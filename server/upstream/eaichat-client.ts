@@ -8,6 +8,8 @@
  * 会话密钥 sk / JWT / cookie 只在内存中，不落日志、不持久化。
  */
 import crypto from 'node:crypto'
+import dayjs from 'dayjs/esm'
+import utc from 'dayjs/esm/plugin/utc'
 import { TOKEN_TASK_DISPLAY_TYPE } from '../../shared/constants'
 import { aesEcbDecrypt, md5, randomAlphaNum, randomPrintable, rsaEncryptPkcs1Hex, sha256 } from './crypto'
 import { UpstreamError, UpstreamNetworkError } from './errors'
@@ -27,9 +29,15 @@ export const JWT_RENEW_THRESHOLD_MS = 6 * 24 * 60 * 60 * 1000
 /** 云智助手登录链路单请求超时 / 独立调用时的整体预算 */
 const EAI_LOGIN_CALL_TIMEOUT_MS = 7_000
 const EAI_LOGIN_BUDGET_MS = 28_000
-/** 一轮「与AI对话」的固定文案与超时（实测 3–5s 内任务到账；超时留足异常余量） */
-const CHAT_ONCE_MESSAGE = '你好，请只回复：收到'
+/** 一轮「与AI对话」的文案与超时（实测 3–5s 内任务到账；超时留足异常余量） */
 const CHAT_ONCE_TIMEOUT_MS = 30_000
+
+dayjs.extend(utc)
+
+/** 北京时间当天日期文案，如「2026年11月18日新闻」 */
+function chatOnceMessage(): string {
+  return dayjs().utcOffset(8).format('YYYY年M月D日新闻')
+}
 
 interface Cookie {
   name: string
@@ -797,7 +805,7 @@ export class EaiChatClient {
   async chatOnce(options: { message?: string; timeoutMs?: number } = {}): Promise<EaiChatOnceResult> {
     const startedAt = Date.now()
     try {
-      const result = await this.chat(options.message ?? CHAT_ONCE_MESSAGE, {
+      const result = await this.chat(options.message ?? chatOnceMessage(), {
         webSearch: false,
         thinking: false,
         timeoutMs: options.timeoutMs ?? CHAT_ONCE_TIMEOUT_MS,
