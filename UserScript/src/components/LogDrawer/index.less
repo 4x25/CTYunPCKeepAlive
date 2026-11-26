@@ -1,0 +1,27 @@
+.ctyun-log-viewer {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+
+  .log-toolbar {
+    flex-shrink: 0;
+    .ant-select { min-width: 110px; }
+    .ant-input-affix-wrapper { flex: 1 1 180px; }
+  }
+
+  .log-count, time { opacity: 0.7; font-size: 12px; }
+  .log-entries { overflow: auto; min-height: 0; }
+  .log-entry {
+    padding: 10px 8px;
+    border-bottom: 1px solid #ddd;
+    border-left: 3px solid transparent;
+    summary { cursor: pointer; overflow-wrap: anywhere; }
+    code, pre { font-size: 12px; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 0; }
+  }
+  .log-warn { border-left-color: #faad14; }
+  .log-error { border-left-color: #ff4d4f; }
+  .log-heading { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .log-message { display: block; margin-top: 4px; }
+}

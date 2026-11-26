@@ -1,18 +1,8 @@
-import { create } from "zustand";
+import { useStore } from "zustand";
+import { logStore, type LogState } from "../utils/logger";
 
-interface LogState {
-  logs: string[];
-  addLog: (...args: any[]) => void;
+function useLog<T>(selector: (state: LogState) => T): T {
+  return useStore(logStore, selector);
 }
 
-const useLog = create<LogState>()((set) => ({
-  logs: [],
-  addLog: (...args) => {
-    console.log(new Date().toLocaleTimeString(), ...args);
-    set((state) => ({
-      logs: [new Date().toLocaleTimeString() + "\t" + args.join(" "), ...state.logs].slice(0, 1000),
-    }));
-  },
-}));
-
-export default useLog;
+export default Object.assign(useLog, logStore);

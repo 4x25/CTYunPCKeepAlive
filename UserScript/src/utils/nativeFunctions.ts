@@ -3,11 +3,12 @@ const { fetch, setTimeout, setInterval, clearTimeout, clearInterval } = (() => {
   iframe.style.display = "none";
   document.body.appendChild(iframe);
 
-  const fetch = iframe.contentWindow!.fetch;
-  const setTimeout = iframe.contentWindow!.setTimeout;
-  const setInterval = iframe.contentWindow!.setInterval;
-  const clearTimeout = iframe.contentWindow!.clearTimeout;
-  const clearInterval = iframe.contentWindow!.clearInterval;
+  const nativeWindow = iframe.contentWindow!;
+  const fetch = nativeWindow.fetch.bind(window);
+  const setTimeout = nativeWindow.setTimeout.bind(window);
+  const setInterval = nativeWindow.setInterval.bind(window);
+  const clearTimeout = nativeWindow.clearTimeout.bind(window);
+  const clearInterval = nativeWindow.clearInterval.bind(window);
 
   return { fetch, setTimeout, setInterval, clearTimeout, clearInterval };
 })();

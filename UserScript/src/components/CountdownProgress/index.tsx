@@ -1,7 +1,6 @@
-import { FC, useEffect, useState } from "react";
+import { FC, useState } from "react";
 import { Progress } from "antd";
 import { useInterval, useLatest, useUpdateEffect } from "ahooks";
-import useLog from "../../hooks/useLog";
 import "./index.less";
 
 interface ICountdownProgressProps {
@@ -13,22 +12,17 @@ interface ICountdownProgressProps {
 }
 
 const CountdownProgress: FC<ICountdownProgressProps> = ({ interval, onEnd }) => {
-  const addLog = useLog((state) => state.addLog);
   const [disabled, setDisabled] = useState(false);
   const [percent, setPercent] = useState(0);
   const percentRef = useLatest(percent);
 
   useUpdateEffect(() => {
-    addLog("续命间隔改为" + interval + "分钟，计时器清零");
-    const nextPercent = 0;
-    addLog("计时器进度：" + nextPercent + "%");
-    setPercent(nextPercent);
+    setPercent(0);
   }, [interval]);
 
   useInterval(
     async () => {
       const nextPercent = percentRef.current + 1;
-      addLog("计时器进度：" + nextPercent + "%");
       setPercent(nextPercent);
       if (nextPercent >= 100) {
         setDisabled(true);

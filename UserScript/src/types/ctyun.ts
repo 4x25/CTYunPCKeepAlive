@@ -57,15 +57,30 @@ interface ICTYun {
   stop(): void;
 
   /** 运行客户端 */
-  run(config: ICTYunConfig): void;
+  run(config: ICTYunConfig): string | void;
+
+  context?: string;
+  onClinkStateChange?: {
+    on(listener: (event: { state: number }) => void): unknown;
+    off(listener: (event: { state: number }) => void): void;
+  };
 
   /** 退出客户端 */
   exit(): void;
 }
 
 declare global {
+  interface HTMLElement {
+    __vue_app__?: {
+      config: {
+        globalProperties: {
+          $dialog: { open: (name: string) => void };
+        };
+      };
+    };
+  }
+
   interface Window {
-    forceMission3?: boolean;
     CTYunPCKeepAliveAppVersion: string;
     ctct: { identify: Function; init: Function; track: Function };
     __APP__: {

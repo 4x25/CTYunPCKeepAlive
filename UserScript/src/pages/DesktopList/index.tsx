@@ -1,4 +1,4 @@
-import { FC, Fragment, useEffect, useState } from "react";
+import { FC, Fragment, useEffect, useRef, useState } from "react";
 import {
   App,
   Button,
@@ -19,18 +19,19 @@ import {
 } from "@ant-design/icons";
 import { useInterval, useRequest } from "ahooks";
 import { unsafeWindow } from "$";
-import useLog from "../../hooks/useLog";
 import DesktopListItem from "../../components/DesktopListItem";
 import CountdownProgress from "../../components/CountdownProgress";
 import LoginDrawer from "../../components/LoginDrawer";
 import useSettings from "../../hooks/useSettings";
-import { doMission4, wait } from "../../utils";
+import { canKeepalive, doMission4, runKeepalive } from "../../utils";
 import { appVersion } from "../../utils/env";
+import { createRunId, logger, type TriggerSource } from "../../utils/logger";
+import type { KeepaliveOptions } from "../../utils/keepalive-task";
+import type { IDesktopListItem } from "../../types/ctyun";
 import "./index.less";
 
 const DesktopList: FC<{}> = ({}) => {
-  const { message } = App.useApp();
-  const addLog = useLog((state) => state.addLog);
+  const { message, notification } = App.useApp();
   const {
     interval,
     setInterval,
@@ -40,18 +41,19 @@ const DesktopList: FC<{}> = ({}) => {
     setAutoMission4,
   } = useSettings();
   const [loginPad, setLoginPad] = useState(false);
+  const [runningIds, setRunningIds] = useState<Set<string>>(() => new Set());
+  const [scheduledRunning, setScheduledRunning] = useState(false);
+  const [scheduleCycle, setScheduleCycle] = useState(0);
+  const announcedSchedule = useRef("");
+  const previousList = useRef<string | undefined>(undefined);
+  const previousListError = useRef<string | undefined>(undefined);
   const { loading: loadingMission3, run: runMission3 } = useRequest(
-    async () => {
-      (unsafeWindow || window).forceMission3 = true;
-      onCountdownEnd();
-      await wait(60 * 60 * 1000);
-      (unsafeWindow || window).forceMission3 = false;
-    },
+    () => runBatch("manual", 60 * 60 * 1000),
     {
       manual: true,
     },
   );
-  const { loading: loadingMission4, run: runMission4 } = useRequest(() => doMission4(), {
+  const { loading: loadingMission4, run: runMission4 } = useRequest((source: TriggerSource) => doMission4({ source }), {
     manual: true,
   });
 
@@ -66,29 +68,126 @@ const DesktopList: FC<{}> = ({}) => {
       pollingInterval: 60 * 60 * 1000,
       pollingWhenHidden: false,
       refreshOnWindowFocus: true,
+      onSuccess: (desktops) => {
+        const summary = desktops.map((desktop) => ({
+          desktopId: desktop.id,
+          desktopName: desktop.objName,
+          status: desktop.useStatus,
+          statusText: desktop.useStatusText,
+        })).sort((a, b) => a.desktopId.localeCompare(b.desktopId));
+        const snapshot = JSON.stringify(summary);
+        if (previousListError.current !== undefined) {
+          logger.info("desktop", "list.recovered", "桌面列表获取已恢复", { count: desktops.length });
+          previousListError.current = undefined;
+        }
+        if (snapshot !== previousList.current) {
+          logger.info("desktop", previousList.current === undefined ? "list.loaded" : "list.changed",
+            previousList.current === undefined ? "已获取桌面列表" : "桌面列表或状态发生变化",
+            { count: desktops.length, available: desktops.filter(canKeepalive).length, desktops: summary });
+          previousList.current = snapshot;
+        }
+      },
+      onError: (error) => {
+        const signature = String(error);
+        if (signature !== previousListError.current) {
+          logger.error("desktop", "list.failed", "获取桌面列表失败", { error });
+          previousListError.current = signature;
+        }
+      },
     },
   );
 
   useInterval(
     () => {
       if (new Date().getHours() === 3) {
-        runMission4();
+        runMission4("scheduled");
       }
     },
     autoMission4 ? 50 * 60 * 1000 : undefined,
   );
 
-  const onCountdownEnd = () => {
-    const buttons = document.querySelectorAll<HTMLButtonElement>(
-      ".desktop[data-id] button.ant-btn-primary:not(.ant-btn-loading):not([disabled])",
-    );
-    if (buttons.length) {
-      addLog("计时结束，即将对", buttons.length, "个云电脑进行续命");
-      buttons.forEach((el) => el.click());
-    } else {
-      addLog("没有需要续命的云电脑");
+  const runDesktop = async (desktop: IDesktopListItem, options: KeepaliveOptions) => {
+    if (runKeepalive.blockedReason(desktop.id)) {
+      const result = await runKeepalive(desktop, options);
+      if (options.source === "manual") message.info(`【${desktop.objName}】${result.reason}`);
+      return result;
+    }
+    const holdMs = options.holdMs ?? (autoMission3 && new Date().getHours() === 3 ? 3_600_000 : 8000);
+    setRunningIds((ids) => new Set(ids).add(desktop.id));
+    try {
+      const result = await runKeepalive(desktop, { ...options, holdMs });
+      if (result.status === "completed") {
+        message.success(`【${desktop.objName}】保活完成`);
+      } else if (result.status === "unconfirmed") {
+        message.warning(`【${desktop.objName}】流程已结束，连接结果待确认`);
+      } else if (result.status === "failed") {
+        notification.error({
+          title: `【${desktop.objName}】保活流程失败`,
+          description: `任务：${result.runId}\n详细原因及失败阶段见运行日志`,
+          duration: 0,
+          styles: { description: { whiteSpace: "pre-wrap" } },
+        });
+      }
+      return result;
+    } finally {
+      setRunningIds((ids) => {
+        const next = new Set(ids);
+        next.delete(desktop.id);
+        return next;
+      });
     }
   };
+
+  const runBatch = async (source: TriggerSource, holdMs?: number) => {
+    const batchId = createRunId("batch");
+    const startedAt = Date.now();
+    const targets = (data ?? []).filter((desktop) => canKeepalive(desktop) && !runKeepalive.blockedReason(desktop.id));
+    const skipped = (data ?? []).filter((desktop) => !targets.includes(desktop)).map((desktop) => ({
+      desktopId: desktop.id, desktopName: desktop.objName,
+      reason: runKeepalive.blockedReason(desktop.id) ?? `桌面状态：${desktop.useStatusText}`,
+    }));
+    const context = {
+      batchId, source, task: holdMs === 3_600_000 || autoMission3 && new Date().getHours() === 3 ? "mission3" : "keepalive",
+      targetCount: targets.length, skipped,
+    };
+    if (!targets.length) {
+      logger.info("scheduler", "batch.skipped", data ? "本轮保活已跳过，暂无可执行桌面" : "桌面列表尚未就绪，本轮保活已跳过", context);
+      return;
+    }
+    logger.info("scheduler", "batch.started", "开始批量保活", context);
+    const results = await Promise.all(targets.map((desktop) => runDesktop(desktop, { source, holdMs, batchId })));
+    const failed = results.filter((result) => result.status === "failed").length;
+    const unconfirmed = results.filter((result) => result.status === "unconfirmed").length;
+    logger[failed || unconfirmed ? "warn" : "info"]("scheduler", "batch.completed", "本轮保活结束", {
+      ...context,
+      completed: results.filter((result) => result.status === "completed").length,
+      failed,
+      unconfirmed,
+      durationMs: Date.now() - startedAt,
+    });
+  };
+
+  const onCountdownEnd = async () => {
+    setScheduledRunning(true);
+    try {
+      await runBatch("scheduled");
+    } catch (error) {
+      logger.error("scheduler", "batch.failed", "自动保活调度异常", { error });
+    } finally {
+      setScheduledRunning(false);
+      setScheduleCycle((cycle) => cycle + 1);
+    }
+  };
+
+  useEffect(() => {
+    const key = `${interval}:${scheduleCycle}`;
+    if (scheduledRunning || announcedSchedule.current === key) return;
+    announcedSchedule.current = key;
+    logger.info("scheduler", "schedule.ready", "已安排下一轮自动保活", {
+      intervalMinutes: interval,
+      expectedAt: new Date(Date.now() + interval * 60_000).toISOString(),
+    });
+  }, [interval, scheduledRunning, scheduleCycle]);
 
   useEffect(() => {
     const app = document.getElementById("app");
@@ -115,8 +214,8 @@ const DesktopList: FC<{}> = ({}) => {
                 icon={<GiftOutlined />}
                 onClick={() =>
                   document
-                    .getElementById("app")!
-                    .__vue_app__.config.globalProperties.$dialog.open("point")
+                    .getElementById("app")
+                    ?.__vue_app__?.config.globalProperties.$dialog.open("point")
                 }
               >
                 积分中心
@@ -215,7 +314,7 @@ const DesktopList: FC<{}> = ({}) => {
                               type="link"
                               size="small"
                               loading={loadingMission4}
-                              onClick={runMission4}
+                              onClick={() => runMission4("manual")}
                             >
                               立即执行
                             </Button>
@@ -233,7 +332,12 @@ const DesktopList: FC<{}> = ({}) => {
 
           <Spin spinning={loading && !data?.length}>
             {data?.map((item) => (
-              <DesktopListItem key={item.id} data={item} />
+              <DesktopListItem
+                key={item.id}
+                data={item}
+                loading={runningIds.has(item.id)}
+                onRun={() => { void runDesktop(item, { source: "manual" }); }}
+              />
             ))}
           </Spin>
         </Flex>

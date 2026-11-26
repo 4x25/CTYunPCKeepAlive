@@ -5,6 +5,7 @@
   "type": "module",
   "pageUrl": "https://4x25.github.io/CTYunPCKeepAlive",
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview"

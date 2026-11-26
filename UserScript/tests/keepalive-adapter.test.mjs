@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { after, beforeEach, test } from "node:test";
+import { registerHooks } from "node:module";
+import { logStore } from "../src/utils/logger.ts";
+
+const asModule = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
+const windowModule = asModule("export const unsafeWindow = { innerWidth: 375, innerHeight: 850 };");
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (context.parentURL?.endsWith("/src/utils/index.ts")) {
+      const replacements = {
+        "$": windowModule,
+        "./assistant": asModule("export const doMission4 = async () => {};"),
+      };
+      if (replacements[specifier]) return { url: replacements[specifier], shortCircuit: true };
+    }
+    if (context.parentURL?.includes("/UserScript/src/") && specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier)) {
+      return { url: new URL(`${specifier}.ts`, context.parentURL).href, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { unsafeWindow } = await import(windowModule);
+const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+const rawFunctions = Object.fromEntries(["setTimeout", "setInterval", "clearTimeout", "clearInterval"].map((name) => [
+  name,
+  function (...args) {
+    if (this !== unsafeWindow) throw new TypeError("Illegal invocation");
+    return globalThis[name](...args);
+  },
+]));
+rawFunctions.fetch = function (...args) {
+  if (this !== unsafeWindow) throw new TypeError("Illegal invocation");
+  return Promise.resolve(args);
+};
+Object.defineProperty(globalThis, "window", { configurable: true, value: unsafeWindow });
+Object.defineProperty(globalThis, "document", {
+  configurable: true,
+  value: {
+    createElement: () => ({ style: {}, contentWindow: rawFunctions }),
+    body: { appendChild() {} },
+  },
+});
+after(() => {
+  if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+  else delete globalThis.window;
+  if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+  else delete globalThis.document;
+});
+
+const native = await import("../src/utils/nativeFunctions.ts");
+const { runKeepalive } = await import("../src/utils/index.ts");
+
+beforeEach((t) => {
+  for (const level of ["debug", "info", "warn", "error"]) t.mock.method(console, level, () => {});
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+  logStore.setState({ logs: [], debugEnabled: false });
+});
+
+test("原生函数导出绑定当前 window，独立调用、对象方法调用和 call 均可使用", async (t) => {
+  const { setTimeout, clearTimeout, setInterval, clearInterval, fetch } = native;
+  let timeouts = 0;
+  let intervals = 0;
+  let cancelled = false;
+  setTimeout(() => timeouts++, 20);
+  const interval = { setInterval }.setInterval(() => intervals++, 5);
+  const timeout = native.default.setTimeout(() => { cancelled = true; }, 10);
+  clearTimeout.call({}, timeout);
+  t.mock.timers.tick(5);
+  clearInterval.call({}, interval);
+  t.mock.timers.tick(15);
+  assert.equal(timeouts, 1);
+  assert.equal(intervals, 1);
+  assert.equal(cancelled, false);
+  assert.deepEqual(await fetch.call({}, "/fixture", { cache: "no-cache" }), ["/fixture", { cache: "no-cache" }]);
+});
+
+test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与清理", async (t) => {
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } });
+  t.after(() => {
+    if (previousStorage) Object.defineProperty(globalThis, "localStorage", previousStorage);
+    else delete globalThis.localStorage;
+  });
+
+  const listeners = new Set();
+  const calls = [];
+  const client = {
+    context: "",
+    onClinkStateChange: {
+      on: (listener) => listeners.add(listener),
+      off: (listener) => listeners.delete(listener),
+    },
+    stop: () => { client.context = ""; },
+    run: () => {
+      calls.push("run");
+      client.context = "adapter-test";
+      for (const listener of listeners) listener({ state: 2 });
+    },
+    exit: () => { calls.push("exit"); },
+  };
+  unsafeWindow.__APP__ = {
+    clink: client,
+    desktop: {
+      deleteDesktopConnection: async () => { calls.push("delete"); },
+      createDesktopConnection: async () => {},
+      connectDesktop: async () => ({ connectionInfo: { desktopInfo: { desktopId: "adapter-test" } } }),
+    },
+  };
+  const flight = runKeepalive(
+    { id: "adapter-test", objName: "测试桌面", useStatus: "25", useStatusText: "运行中" },
+    { source: "manual" },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(8000);
+  assert.equal((await flight).status, "completed");
+  assert.equal(calls.filter((call) => call === "run").length, 1);
+  assert.equal(calls.filter((call) => call === "delete").length, 2);
+  assert.ok(calls.includes("exit"));
+  assert.equal(listeners.size, 0);
+  assert.equal(logStore.getState().logs[0].event, "keepalive.completed");
+});

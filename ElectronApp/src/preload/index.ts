@@ -36,16 +36,17 @@ main#CTYunPCKeepAlive + div#app::before {
   `;
   (document.head || document.documentElement).appendChild(style);
 
+  const loadScript = async (url: string) => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`脚本下载失败：${new URL(url).origin} HTTP ${response.status}`);
+    const code = await response.text();
+    if (!code.trim().startsWith("// ==UserScript==")) {
+      throw new Error(`脚本内容校验失败：${new URL(url).origin}`);
+    }
+    return code;
+  };
   try {
-    const jsCode = await fetch("http://127.0.0.1:5173/__vite-plugin-monkey.install.user.js")
-      .then((res) => res.text())
-      .then((text) => {
-        if (text.trim().startsWith("// ==UserScript==")) {
-          return text;
-        } else {
-          throw new Error("Proxy not working");
-        }
-      })
+    const code = await loadScript("http://127.0.0.1:5173/__vite-plugin-monkey.install.user.js")
       .catch(() => {
         return Promise.any(
           [
@@ -57,31 +58,23 @@ main#CTYunPCKeepAlive + div#app::before {
             "https://hk.gh-proxy.org",
             "https://gh-proxy.org",
           ].map((proxy) =>
-            fetch(
+            loadScript(
               proxy +
                 "/https://github.com/4x25/CTYunPCKeepAlive/raw/refs/heads/dist/user-script.user.js?_=" +
                 Date.now(),
-            )
-              .then((res) => res.text())
-              .then((text) => {
-                if (text.trim().startsWith("// ==UserScript==")) {
-                  return text;
-                } else {
-                  throw new Error("Proxy not working");
-                }
-              }),
+            ),
           ),
         );
       });
 
     const script = document.createElement("script");
     script.textContent = `;window.CTYunPCKeepAliveAppVersion = '${version}';`;
-    script.textContent += jsCode;
+    script.textContent += code;
     (document.head || document.documentElement).appendChild(script);
   } catch (error) {
     style.textContent += `
 body > div#app::before {
-  content: '天翼云电脑续命工具\\A 加载失败！\\A \\A ${(error as Error).message}';
+  content: ${JSON.stringify(`天翼云电脑续命工具\n加载失败！\n\n${error instanceof Error ? error.message : String(error)}`).replace(/\\n/g, "\\A ")};
 }
     `;
   }

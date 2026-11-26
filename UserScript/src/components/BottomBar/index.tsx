@@ -1,27 +1,26 @@
-import { FC, Fragment, useState } from "react";
+import { FC, Fragment, useRef, useState } from "react";
 import { useRequest } from "ahooks";
-import { Badge, Button, Drawer, Flex, Input, Tooltip } from "antd";
+import { Badge, Button, Flex, Tooltip } from "antd";
 import { BugTwoTone, GithubOutlined } from "@ant-design/icons";
-import useLog from "../../hooks/useLog";
 import { appVersion, scriptVersion } from "../../utils/env";
+import { logger } from "../../utils/logger";
+import LogDrawer from "../LogDrawer";
 import "./index.less";
 
 const BottomBar: FC<{}> = ({}) => {
-  const logs = useLog((state) => state.logs);
   const [logVisible, setLogVisible] = useState(false);
   const [hasUpdate, setHasUpdate] = useState(!appVersion);
+  const lastError = useRef<string | undefined>(undefined);
+  const notifiedVersion = useRef("");
 
   const { data } = useRequest(
     async () => {
-      const res = await Promise.any(
-        [
-          "https://api.github.com/repos/4x25/CTYunPCKeepAlive/releases/latest",
-        ].map((url) =>
-          fetch(url, { mode: "cors", cache: "no-cache" }).then((res) =>
-            res.json(),
-          ),
-        ),
-      );
+      const response = await fetch("https://api.github.com/repos/4x25/CTYunPCKeepAlive/releases/latest", {
+        mode: "cors", cache: "no-cache",
+      });
+      if (!response.ok) throw new Error(`更新检查返回 HTTP ${response.status}`);
+      const res = await response.json();
+      if (typeof res.tag_name !== "string") throw new Error("更新检查响应缺少版本号");
       return res as {
         tag_name: string;
         html_url: string;
@@ -30,7 +29,16 @@ const BottomBar: FC<{}> = ({}) => {
     {
       ready: !hasUpdate,
       pollingInterval: hasUpdate ? undefined : 60 * 60 * 1000,
+      onError: (error) => {
+        if (lastError.current === String(error)) return;
+        lastError.current = String(error);
+        logger.warn("update", "update.failed", "检查客户端更新失败", { error });
+      },
       onSuccess: (data) => {
+        if (lastError.current !== undefined) {
+          logger.info("update", "update.recovered", "更新检查已恢复");
+          lastError.current = undefined;
+        }
         if (!appVersion) {
           setHasUpdate(true);
           return;
@@ -49,6 +57,12 @@ const BottomBar: FC<{}> = ({}) => {
             (newX === x && newY > y) ||
             (newX === x && newY === y && newZ > z)
           ) {
+            if (notifiedVersion.current !== data.tag_name) {
+              notifiedVersion.current = data.tag_name;
+              logger.info("update", "update.available", "发现新的客户端版本", {
+                currentVersion: appVersion, latestVersion: data.tag_name,
+              });
+            }
             setHasUpdate(true);
             return;
           }
@@ -85,37 +99,13 @@ const BottomBar: FC<{}> = ({}) => {
             style={{ borderRadius: 0 }}
             type="text"
             icon={<BugTwoTone />}
+            aria-label="运行日志"
             onClick={() => setLogVisible(true)}
           />
         </Tooltip>
       </Flex>
 
-      <Drawer
-        title="运行日志（最新 1000 条）"
-        size="80vh"
-        placement="bottom"
-        open={logVisible}
-        onClose={() => setLogVisible(false)}
-        styles={{
-          body: {
-            padding: 0,
-          },
-        }}
-      >
-        <Input.TextArea
-          size="small"
-          readOnly
-          value={logs.join("\n")}
-          styles={{
-            root: {
-              width: "100%",
-              height: "100%",
-              border: "none",
-              outline: "none",
-            },
-          }}
-        />
-      </Drawer>
+      <LogDrawer visible={logVisible} onClose={() => setLogVisible(false)} />
     </Fragment>
   );
 };

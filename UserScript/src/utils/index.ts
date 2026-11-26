@@ -1,10 +1,12 @@
 import { unsafeWindow } from "$";
 import dayjs from "dayjs";
-import { memoize } from "lodash-es";
 import nativeFunctions, { clearTimeout, setTimeout } from "./nativeFunctions";
+import { createKeepaliveRunner } from "./keepalive-task";
+import { logger } from "./logger";
 import useLog from "../hooks/useLog";
-import { ICTYun } from "../types/ctyun";
 import useSettings from "../hooks/useSettings";
+
+export { canKeepalive } from "./keepalive-task";
 
 export const wait = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -54,19 +56,14 @@ export function hookWindow(win = window) {
     ) {
       try {
         Object.defineProperty(win, name, {
-          value: nativeFunctions[name].bind(win),
+          value: nativeFunctions[name],
           writable: false,
           configurable: false,
           enumerable: true,
         });
-        useLog.getState().addLog(`[Success] ${name} 已恢复为原生版本并锁定`);
+        logger.debug("app", "timer.restored", "已恢复原生计时函数", { name });
       } catch (e) {
-        useLog
-          .getState()
-          .addLog(
-            `[Error] 无法恢复 ${name}，可能是 configurable 被网页设为了 false`,
-            (e as Error).message,
-          );
+        logger.warn("app", "timer.restore_failed", "原生计时函数恢复失败，可能影响调度", { name, error: e });
       }
     }
   });
@@ -94,94 +91,45 @@ export interface IDesktopInfo {
   token: string;
 }
 
-function _keepalive(
-  desktopInfo: IDesktopInfo,
-  options: {
-    /** 连接上后停留多久断开，@default 8000 (8s) */
-    delay?: number;
-  } = {},
-): Promise<void> {
-  const { delay = 8 * 1000 } = options;
-  let instanceCTYun: ICTYun;
-  return new Promise(async (resolve, reject) => {
-    try {
-      const config = {
-        uri: `wss://${desktopInfo.clinkLvsInHost}/clinkProxy/${desktopInfo.desktopId}`,
-        servername: `${desktopInfo.host}:${desktopInfo.port}`,
-        host: desktopInfo.internalIp,
-        port: desktopInfo.internalPort,
-        cert: desktopInfo.clientCert,
-        ca: desktopInfo.caCert,
-        ssl: true,
-        key: desktopInfo.clientKey,
-        screen: {
-          w: (unsafeWindow || window).innerWidth,
-          h: (unsafeWindow || window).innerHeight,
-        },
-        desktopId: desktopInfo.desktopId,
-        token: desktopInfo.token,
-        deviceType: 60,
-        deviceCode:
-          localStorage.getItem("web_device_code") ||
-          localStorage.getItem("web_phone_device_code"),
-        osType: desktopInfo.osType,
-        osName: desktopInfo.osName,
-        userAccount: desktopInfo.tenantMemberAccount,
-        clipBoardIn: desktopInfo.clipBoardIn,
-        clipBoardOut: desktopInfo.clipBoardOut,
-        dragFileIn: desktopInfo.dragFileIn,
-        dragFileOut: desktopInfo.dragFileOut,
-        clientStrategy: desktopInfo.clientStrategy,
-        oqs: 0,
-        flowChartConfig: 2,
-        picUpperFrameRatio: 15,
-        picQulity: 4,
-        videoQulity: 3,
-        subjpegQuality: 90,
-        videoFrameRatio: 25,
-      };
-      useLog
-        .getState()
-        .addLog(`[1/6] 开始续命云电脑：【${desktopInfo.nickName}】`);
-      instanceCTYun = (unsafeWindow || window).__APP__.clink;
-      useLog.getState().addLog("[2/6] 已创建云电脑实例");
-
-      const timer = setTimeout(
-        () => {
-          useLog.getState().addLog("[TIMEOUT] 完犊子，续命失败超时了！");
-          instanceCTYun.stop();
-          instanceCTYun.exit();
-          reject(new Error("TIMEOUT"));
-        },
-        delay + 30 * 1000,
-      );
-
-      useLog.getState().addLog("[3/6] 云电脑前序停止");
-      instanceCTYun.stop();
-      useLog.getState().addLog("[4/6] 云电脑连接中...");
-      instanceCTYun.run(config);
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      useLog.getState().addLog("[5/6] 云电脑实例续命完成，开始清理实例");
-      instanceCTYun.stop();
-      instanceCTYun.exit();
-      clearTimeout(timer);
-      useLog.getState().addLog("[6/6] 云电脑续命流程结束");
-      resolve();
-    } catch (error) {
-      useLog
-        .getState()
-        .addLog(`[ERROR] 云电脑续命流程异常：${(error as Error).message}`);
-      reject(error);
-    } finally {
-      keepalive.cache.delete(desktopInfo.desktopId);
-    }
-  });
-}
-
-export const keepalive = memoize(
-  _keepalive,
-  (desktopInfo) => desktopInfo.desktopId,
-);
+export const runKeepalive = createKeepaliveRunner({
+  getApp: () => (unsafeWindow || window).__APP__,
+  timers: { setTimeout, clearTimeout },
+  createConfig: (desktopInfo) => ({
+    uri: `wss://${desktopInfo.clinkLvsInHost}/clinkProxy/${desktopInfo.desktopId}`,
+    servername: `${desktopInfo.host}:${desktopInfo.port}`,
+    host: desktopInfo.internalIp,
+    port: desktopInfo.internalPort,
+    cert: desktopInfo.clientCert,
+    ca: desktopInfo.caCert,
+    ssl: true,
+    key: desktopInfo.clientKey,
+    screen: {
+      w: (unsafeWindow || window).innerWidth,
+      h: (unsafeWindow || window).innerHeight,
+    },
+    desktopId: desktopInfo.desktopId,
+    token: desktopInfo.token,
+    deviceType: 60,
+    deviceCode:
+      localStorage.getItem("web_device_code") ||
+      localStorage.getItem("web_phone_device_code"),
+    osType: desktopInfo.osType,
+    osName: desktopInfo.osName,
+    userAccount: desktopInfo.tenantMemberAccount,
+    clipBoardIn: desktopInfo.clipBoardIn,
+    clipBoardOut: desktopInfo.clipBoardOut,
+    dragFileIn: desktopInfo.dragFileIn,
+    dragFileOut: desktopInfo.dragFileOut,
+    clientStrategy: desktopInfo.clientStrategy,
+    oqs: 0,
+    flowChartConfig: 2,
+    picUpperFrameRatio: 15,
+    picQulity: 4,
+    videoQulity: 3,
+    subjpegQuality: 90,
+    videoFrameRatio: 25,
+  }),
+});
 
 export function doMission4(onLog = useLog.getState().addLog) {
   return new Promise<void>((resolve, reject) => {
