@@ -1,0 +1,142 @@
+import { abortable, AssistantHttpError, readAssistantResponse } from "./assistant-response";
+import { ASSISTANT_ORIGIN } from "./assistant-auth";
+
+const CHAT_PATH = "/ai/portal/v3/openai/chat/completions";
+type AnyFunction = (...args: any[]) => any;
+type WebpackRuntime = ((id: string) => Record<string, unknown>) & {
+  m: Record<string, AnyFunction>;
+};
+interface AssistantRuntime {
+  authorization: () => string;
+  sign: (input: { headers: Record<string, string>; data: string }) => Record<string, string>;
+  url: (value: string) => string;
+  store: { state: Record<string, any>; getters: Record<string, unknown> };
+}
+const runtimes = new WeakMap<Document, AssistantRuntime>();
+const source = (value: AnyFunction) => Function.prototype.toString.call(value);
+
+function requireOne<T>(items: T[], message: string): T {
+  if (items.length !== 1) throw new AssistantHttpError("configuration", message);
+  return items[0];
+}
+
+function getRuntime(win: Window): AssistantRuntime {
+  if (win.location.origin !== ASSISTANT_ORIGIN) {
+    throw new AssistantHttpError("configuration", "助手 HTTP 请求来源不匹配");
+  }
+  const cached = runtimes.get(win.document);
+  if (cached) return cached;
+  const chunks = (win as unknown as Record<string, any>).webpackChunkecloud_ai_assistant_web;
+  if (!Array.isArray(chunks)) throw new AssistantHttpError("configuration", "助手 HTTP SDK 尚未加载");
+  let runtime: WebpackRuntime | undefined;
+  // 获取当前 iframe 已加载的官方模块，按协议特征识别，避免绑定发布版本的模块编号。
+  chunks.push([[`ctyun-keepalive-http-${crypto.randomUUID()}`], {}, (value: WebpackRuntime) => { runtime = value; }]);
+  if (!runtime?.m) throw new AssistantHttpError("configuration", "助手 HTTP SDK 不兼容");
+  const load = (matches: (text: string) => boolean) => {
+    const id = requireOne(Object.keys(runtime!.m).filter((key) => matches(source(runtime!.m[key]))),
+      "无法识别助手 HTTP 协议模块");
+    return runtime!(id);
+  };
+  const auth = load((text) => text.includes("ylauon") && text.includes("YL-Authorization"));
+  const signing = load((text) => text.includes("Web-Signature") && text.includes("YL-Product-Id"));
+  const stores = load((text) => /ipcRendererData\s*:/.test(text) && /asideHistory\s*:/.test(text) && /userInfo\s*:/.test(text));
+  const findFunction = (exports: Record<string, unknown>, matches: (fn: AnyFunction) => boolean) =>
+    requireOne([...new Set(Object.values(exports))].filter(
+      (value): value is AnyFunction => typeof value === "function" && matches(value as AnyFunction),
+    ), "助手 HTTP 协议函数不兼容");
+  const result: AssistantRuntime = {
+    authorization: findFunction(auth, (fn) => fn.length === 0 && source(fn).includes("ylauon") && source(fn).includes("Bearer")) as AssistantRuntime["authorization"],
+    sign: findFunction(signing, (fn) => source(fn).includes("YL-Main-Version") && source(fn).includes("YL-Product-Id")) as AssistantRuntime["sign"],
+    url: findFunction(signing, (fn) => source(fn).includes("/ai/portal/wenc/v")) as AssistantRuntime["url"],
+    store: requireOne(Object.values(stores).filter((value): value is AssistantRuntime["store"] =>
+      Boolean(value && typeof value === "object" && "state" in value && "getters" in value)),
+    "助手 HTTP 会话状态不可用"),
+  };
+  runtimes.set(win.document, result);
+  return result;
+}
+
+export function isAssistantHttpReady(win: Window): boolean {
+  try {
+    const runtime = getRuntime(win);
+    return typeof runtime.store.getters["industry/curIndustryModel"] === "string" &&
+      Boolean(runtime.authorization());
+  } catch {
+    return false;
+  }
+}
+
+export async function sendAssistantMessage(
+  win: Window,
+  question: string,
+  options: { timeoutMs?: number } = {},
+) {
+  let runtime: AssistantRuntime;
+  try { runtime = getRuntime(win); }
+  catch (error) {
+    if (error instanceof AssistantHttpError) throw error;
+    throw new AssistantHttpError("configuration", "助手 HTTP SDK 初始化失败");
+  }
+  let authorization: string;
+  try { authorization = runtime.authorization(); }
+  catch { throw new AssistantHttpError("configuration", "助手 HTTP 登录状态读取失败"); }
+  if (typeof authorization !== "string") throw new AssistantHttpError("configuration", "助手 HTTP 登录状态格式不兼容");
+  if (!authorization) throw new AssistantHttpError("unauthorized", "助手登录凭证已失效", 401, true);
+  const model = runtime.store.getters["industry/curIndustryModel"];
+  if (typeof model !== "string" || !model || model.includes("__local__")) {
+    throw new AssistantHttpError("configuration", "助手云端模型尚未就绪");
+  }
+  const device = runtime.store.state.ipcRendererData || {};
+  const tenant = runtime.store.state.userInfo?.userConfig?.currentTenantIdStr;
+  const body = JSON.stringify({
+    key_model: model,
+    messages: [{ role: "user", content: question }],
+    stream: true,
+    client_retry: false,
+    web_search: true,
+    enable_thinking: false,
+    ...(tenant ? { tenantId: tenant } : {}),
+  });
+  let headers = Object.fromEntries(Object.entries({
+    "Content-Type": "application/json",
+    "x-eai-xuid": device.xuid,
+    "x-eai-env": device.env,
+    "x-eai-version": device.versionCode,
+    "x-user-agent": device.xua,
+    "x-eai-source": "web-eai",
+    "x-eai-tenant-id": tenant,
+    "x-eai-env-code": device.private_env_code,
+    "YL-Authorization": authorization,
+  }).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)]));
+  let url: URL;
+  try {
+    headers = runtime.sign({ headers, data: body });
+    url = new URL(runtime.url(`${ASSISTANT_ORIGIN}${CHAT_PATH}`));
+  } catch {
+    throw new AssistantHttpError("configuration", "助手 HTTP 请求签名失败");
+  }
+  if (
+    url.origin !== ASSISTANT_ORIGIN || url.username || url.password ||
+    !/^\/ai\/portal\/(?:wenc\/)?v3\/openai\/chat\/completions$/.test(url.pathname)
+  ) throw new AssistantHttpError("configuration", "助手 HTTP 接口地址不匹配");
+  const iframeWindow = win as Window & typeof globalThis;
+  const controller = new iframeWindow.AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 120_000);
+  try {
+    let response: Response;
+    try {
+      response = await abortable(win.fetch(url.href, {
+        method: "POST", credentials: "include", redirect: "error",
+        headers, body, signal: controller.signal,
+      }), controller.signal);
+    } catch (error) {
+      if (error instanceof AssistantHttpError) throw error;
+      if (controller.signal.aborted) throw new AssistantHttpError("timeout", "助手 HTTP 对话超时，结果未确认");
+      throw new AssistantHttpError("network", "助手 HTTP 请求失败，结果未确认");
+    }
+    return await readAssistantResponse(response, controller.signal);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
