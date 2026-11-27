@@ -4,13 +4,13 @@ import { registerHooks } from "node:module";
 import { runInNewContext } from "node:vm";
 import { logStore } from "../src/utils/logger.ts";
 
-// Exercise the real assistant orchestration with a local DOM and bridge,
+// Exercise the real assistant orchestration with a local DOM,
 // keeping network, credentials and the running Electron entirely out of this test.
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (context.parentURL?.endsWith("/src/utils/assistant.ts")) {
       const stubs = {
-        "./env": "export const isElectronClient = true; export const clientBridge = { apiVersion: 1 };",
+        "./env": "export const isElectronClient = true;",
         "./nativeFunctions": "export const setTimeout = (...args) => globalThis.setTimeout(...args);",
       };
       if (stubs[specifier]) {

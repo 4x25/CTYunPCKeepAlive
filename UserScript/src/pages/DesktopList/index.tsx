@@ -21,10 +21,10 @@ import { useInterval, useRequest } from "ahooks";
 import { unsafeWindow } from "$";
 import DesktopListItem from "../../components/DesktopListItem";
 import CountdownProgress from "../../components/CountdownProgress";
-import LoginDrawer from "../../components/LoginDrawer";
 import useSettings from "../../hooks/useSettings";
 import { canKeepalive, doMission4, runKeepalive } from "../../utils";
-import { appVersion } from "../../utils/env";
+import { appVersion, isElectronClient } from "../../utils/env";
+import { ensureAssistantSession } from "../../utils/assistant";
 import { createRunId, logger, type TriggerSource } from "../../utils/logger";
 import type { KeepaliveOptions } from "../../utils/keepalive-task";
 import type { IDesktopListItem } from "../../types/ctyun";
@@ -40,7 +40,7 @@ const DesktopList: FC<{}> = ({}) => {
     autoMission4,
     setAutoMission4,
   } = useSettings();
-  const [loginPad, setLoginPad] = useState(false);
+  const [enablingMission4, setEnablingMission4] = useState(false);
   const [runningIds, setRunningIds] = useState<Set<string>>(() => new Set());
   const [scheduledRunning, setScheduledRunning] = useState(false);
   const [scheduleCycle, setScheduleCycle] = useState(0);
@@ -55,7 +55,26 @@ const DesktopList: FC<{}> = ({}) => {
   );
   const { loading: loadingMission4, run: runMission4 } = useRequest((source: TriggerSource) => doMission4({ source }), {
     manual: true,
+    onError: () => message.error("AI任务未完成，详情见运行日志"),
   });
+
+  useEffect(() => {
+    if (isElectronClient && autoMission4) void ensureAssistantSession().catch(() => {});
+  }, [autoMission4]);
+
+  const enableMission4 = async (value: boolean) => {
+    if (!value) { setAutoMission4(false); return; }
+    setEnablingMission4(true);
+    try {
+      await ensureAssistantSession();
+      setAutoMission4(true);
+      message.success("云智助手已登录，自动积分任务已启用");
+    } catch {
+      message.error("助手登录未完成，详情见运行日志");
+    } finally {
+      setEnablingMission4(false);
+    }
+  };
 
   const { loading, data } = useRequest(
     () =>
@@ -103,7 +122,7 @@ const DesktopList: FC<{}> = ({}) => {
         runMission4("scheduled");
       }
     },
-    autoMission4 ? 50 * 60 * 1000 : undefined,
+    isElectronClient && autoMission4 ? 50 * 60 * 1000 : undefined,
   );
 
   const runDesktop = async (desktop: IDesktopListItem, options: KeepaliveOptions) => {
@@ -288,26 +307,14 @@ const DesktopList: FC<{}> = ({}) => {
                             </Button>
                           )}
                         </Flex>
-                        <Flex align="center">
+                        {isElectronClient && <Flex align="center" wrap>
                           <span>与AI对话1次：</span>
                           <Switch
+                            aria-label="与AI对话1次"
                             size="small"
                             checked={autoMission4}
-                            onChange={(value) => {
-                              if (value) {
-                                message.info({
-                                  content: "该功能需要登录云智助手",
-                                  styles: {
-                                    root: {
-                                      zIndex: 1080,
-                                    },
-                                  },
-                                });
-                                setLoginPad(true);
-                              } else {
-                                setAutoMission4(value);
-                              }
-                            }}
+                            loading={enablingMission4}
+                            onChange={enableMission4}
                           />
                           {autoMission4 && (
                             <Button
@@ -319,7 +326,7 @@ const DesktopList: FC<{}> = ({}) => {
                               立即执行
                             </Button>
                           )}
-                        </Flex>
+                        </Flex>}
                       </Flex>
                     </Fragment>
                   )}
@@ -342,15 +349,6 @@ const DesktopList: FC<{}> = ({}) => {
           </Spin>
         </Flex>
       </div>
-
-      <LoginDrawer
-        open={loginPad}
-        onClose={() => setLoginPad(false)}
-        onLogin={() => {
-          setLoginPad(false);
-          setAutoMission4(true);
-        }}
-      />
     </Fragment>
   );
 };

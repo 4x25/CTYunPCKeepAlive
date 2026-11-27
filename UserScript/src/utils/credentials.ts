@@ -34,7 +34,7 @@ function validate(value: unknown): Credentials {
   return { username: username.trim(), password };
 }
 
-function currentAccountId(): string | null {
+export function getCurrentAccountId(): string | null {
   try {
     const id = JSON.parse(localStorage.getItem("authData") || "null")?.userId;
     return (typeof id === "string" && id.trim() && id.length <= 128) ||
@@ -50,7 +50,7 @@ function readRecord(): EncryptedCredentials | null {
     const record = JSON.parse(localStorage.getItem(CREDENTIALS_STORAGE_KEY) || "null");
     if (
       record?.version !== 2 || typeof record.accountId !== "string" ||
-      record.accountId !== currentAccountId() || typeof record.revision !== "string" ||
+      record.accountId !== getCurrentAccountId() || typeof record.revision !== "string" ||
       !/^[\w-]{1,64}$/.test(record.revision) ||
       typeof record.iv !== "string" || record.iv.length !== 16 ||
       typeof record.ciphertext !== "string" || !record.ciphertext || record.ciphertext.length > 65536 ||
@@ -106,7 +106,7 @@ export async function saveCredentials(
 ): Promise<string | null> {
   assertOrigin();
   const credentials = validate(value);
-  const accountId = currentAccountId();
+  const accountId = getCurrentAccountId();
   if (!accountId) throw new Error("请先登录天翼云电脑");
   try {
     const key = await getKey(true);
@@ -116,7 +116,7 @@ export async function saveCredentials(
       { name: "AES-GCM", iv, additionalData: additionalData(accountId, revision) },
       key, encoder.encode(JSON.stringify(credentials)),
     );
-    if (!shouldSave() || currentAccountId() !== accountId) return null;
+    if (!shouldSave() || getCurrentAccountId() !== accountId) return null;
     const record: EncryptedCredentials = {
       version: 2, accountId, revision, iv: base64(iv), ciphertext: base64(new Uint8Array(ciphertext)),
     };
