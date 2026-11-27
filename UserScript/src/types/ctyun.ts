@@ -34,6 +34,8 @@ interface ICTYunConfig {
   desktopId: string;
   token: string;
   deviceType: number;
+  /** 只读预览连接：SDK 只建立主通道与画面通道 */
+  displayOnly: boolean;
   deviceCode: string | null;
   osType: number;
   osName: string;

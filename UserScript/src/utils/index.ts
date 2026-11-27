@@ -107,7 +107,9 @@ export const runKeepalive = createKeepaliveRunner({
     },
     desktopId: desktopInfo.desktopId,
     token: desktopInfo.token,
-    deviceType: 60,
+    // 只读预览连接，不认领桌面交互会话。
+    deviceType: 100,
+    displayOnly: true,
     deviceCode:
       localStorage.getItem("web_device_code") ||
       localStorage.getItem("web_phone_device_code"),

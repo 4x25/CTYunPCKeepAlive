@@ -88,6 +88,7 @@ test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与
 
   const listeners = new Set();
   const calls = [];
+  const configs = [];
   const client = {
     context: "",
     onClinkStateChange: {
@@ -95,8 +96,9 @@ test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与
       off: (listener) => listeners.delete(listener),
     },
     stop: () => { client.context = ""; },
-    run: () => {
+    run: (config) => {
       calls.push("run");
+      configs.push(config);
       client.context = "adapter-test";
       for (const listener of listeners) listener({ state: 2 });
     },
@@ -118,6 +120,8 @@ test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与
   t.mock.timers.tick(8000);
   assert.equal((await flight).status, "completed");
   assert.equal(calls.filter((call) => call === "run").length, 1);
+  assert.equal(configs[0].deviceType, 100);
+  assert.equal(configs[0].displayOnly, true);
   assert.equal(calls.filter((call) => call === "delete").length, 2);
   assert.ok(calls.includes("exit"));
   assert.equal(listeners.size, 0);
