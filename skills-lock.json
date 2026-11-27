@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "skills": {
+    "agent-browser": {
+      "source": "vercel-labs/agent-browser",
+      "commit": "3f43a2affd9944298104b7bb39d5f241aef85e91",
+      "sourceType": "github",
+      "skillPath": "skills/agent-browser/SKILL.md",
+      "computedHash": "a0dfac7503f69bcf529b2660fc79964064c4f179eb65695904ddc45fc0d99d20"
+    },
+    "antd": {
+      "source": "ant-design/ant-design-cli",
+      "commit": "b82d656ae100e241b4c1166b9547382656c10f43",
+      "sourceType": "github",
+      "skillPath": "skills/antd/SKILL.md",
+      "computedHash": "5a3feb6a3530550e759edacf9e89dfc1f05a3b39c5125afeae5dad829dad66b6"
+    }
+  }
+}

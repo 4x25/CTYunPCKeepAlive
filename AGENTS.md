@@ -1,0 +1,116 @@
+# AGENTS.md
+
+## 项目概览
+
+天翼云电脑续命工具，两个 npm 包共用一套核心业务：
+
+- `UserScript/`：**全部业务逻辑**。React + Ant Design + vite-plugin-monkey，产物 `dist/user-script.user.js` 可安装到油猴，也由 Electron 客户端加载。
+- `ElectronApp/`：Windows 桌面壳。主进程只负责创建窗口、加载 `https://pc.ctyun.cn/`；preload 负责注入用户脚本。**不要在 Electron 层增加业务逻辑、凭据存储或 IPC 数据通道。**
+- `UserScript/src/main.tsx` 是脚本入口，`UserScript/src/App.tsx` 按 hash 路由渲染登录页/桌面列表；`ElectronApp/src/main/index.ts` 和 `src/preload/index.ts` 是桌面壳入口。
+- 日志格式化与脱敏在 `UserScript/src/utils/logging.ts`，store 与 `logger` 在 `UserScript/src/utils/logger.ts`。
+
+## 环境与启动
+
+要求 Node.js 22+（实测 Node 24）。每个子包独立 `npm install`，仓库不提交 lockfile（`.gitignore` 已忽略 `package-lock.json`）。
+
+### UserScript
+
+```bash
+cd UserScript
+npm install
+npm run dev     # http://127.0.0.1:5173/__vite-plugin-monkey.install.user.js
+npm run build   # tsc + vite build
+npm test        # node --test tests/*.test.mjs
+```
+
+单跑一个测试文件：
+
+```bash
+node --test tests/assistant-session.test.mjs
+```
+
+### ElectronApp
+
+```bash
+cd ElectronApp
+npm install     # 见下方 Electron 二进制下载坑
+npm run dev
+npm run build   # typecheck + electron-vite build
+npm run build:win   # Windows 安装包/便携版，仅维护 Windows 产物
+```
+
+**Electron 二进制下载坑**：`postinstall` 会从 GitHub 下载 Electron，国内网络常失败。用镜像重装：
+
+```bash
+ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ ELECTRON_CUSTOM_DIR='{{ version }}' npm install
+```
+
+`electron-builder.yml` 里的 `electronDownload.mirror` 只影响打包，不影响 `postinstall` 下载。
+
+### 联调顺序（重要）
+
+1. 先启动 `UserScript` 的 `npm run dev`（固定 5173）。
+2. 再启动 `ElectronApp` 的 `npm run dev`。
+3. Electron preload 优先加载 `http://127.0.0.1:5173/__vite-plugin-monkey.install.user.js`，失败才回退 GitHub 代理的 `dist` 分支远程脚本。**如果 5173 没启动，客户端会加载线上旧版脚本，本地修改看起来“没生效”。**
+
+需要自动化操作客户端窗口时，以调试端口启动：
+
+```bash
+cd ElectronApp
+npm run dev -- --remoteDebuggingPort 9222
+```
+
+然后用 agent-browser（全局 CLI）连接，不要把用户自己的浏览器当作目标：
+
+```bash
+agent-browser --session ctyun-client connect 9222
+```
+
+## 核心架构与约束
+
+### 官方页面依赖
+
+- `UserScript` 依赖天翼云页面结构和官方 `main.*` bundle：`src/layouts/ExternalLayout/useCTYunSDK.ts` 会下载官方脚本、定点替换 mount 逻辑并暴露 `window.__APP__`。官方页面改版后，选择器和替换字符串可能需要同步调整。
+- 云智助手功能依赖跨域 iframe document 访问，**仅在 Electron 内可用**；Electron 的 `webSecurity: false` 是该能力的前提，不要移除。
+- 客户端识别：preload 注入 `window.CTYunPCKeepAliveAppVersion`，脚本再结合 UA 的 `Electron/` 判断 `isElectronClient`（`src/utils/env.ts`）。
+
+### 凭据与云智助手
+
+- 凭据由 `UserScript/src/utils/credentials.ts` 管理：Web Crypto AES-GCM 加密，密文存 `pc.ctyun.cn` 的 localStorage（`CTYunPCKeepAlive_CREDENTIALS`），随机不可导出密钥存同源 IndexedDB（`CTYunPCKeepAlive`）。不要改回 Electron safeStorage/IPC 方案，也不要把明文写入磁盘或日志。
+- 主站密码登录成功后由 `src/utils/credential-capture.ts` 保存；必须等进入 `#/desktop-list` 且 `authData` 更新后才写。验证码登录不会保存凭据。
+- 助手使用常驻 iframe（id `CTYunPCKeepAlive-assistant`）。`src/utils/assistant.ts` 负责自动登录、会话绑定、失效重登、并发合并；`assistant-http.ts` / `assistant-response.ts` 负责在 iframe 内发 HTTP 对话并解析 SSE/JSON；`assistant-identity.ts` 负责人工登录后的账号一致性校验。
+- **助手页面只在需要人工介入时显示**（自动登录失败、验证码/二次验证、缺少凭据），人工登录成功后必须自动收起并继续原任务。不要恢复“查看助手”入口或常驻状态展示。
+- 助手 HTTP 对话必须收到有效回复和正常结束标记才算成功；HTTP 200 的业务失败、空回复、截断、异常断流、超时都要判失败。明确 401 且尚未生成时才能重登重试一次，结果未知时不能自动重发。
+
+### 保活
+
+- `src/utils/keepalive-task.ts` 持有完整生命周期：删除旧连接、创建/连接桌面、等待 SDK 确认、保持、清理。SDK 只有一个共享 clink 实例，**不同桌面必须串行**；同一桌面并发会被跳过。
+- 每个 SDK 请求 30 秒超时；超时后的迟到请求只能观察结算，不能恢复旧任务。不要绕过 `createKeepaliveRunner` 直接调用 `__APP__` 做保活。
+- 默认保持约 8 秒；“使用1小时”任务通过 `holdMs = 3600000` 复用同一流程。
+- 计时器和 `fetch` 通过 `src/utils/nativeFunctions.ts` 从隐藏 iframe 获取并绑定到当前 window；`hookWindow()` 会把被宿主篡改的计时器恢复为原生版本。改这部分时不要破坏 `this` 绑定，否则浏览器会抛 `Illegal invocation`，调度和请求都会失效。
+
+### 日志
+
+- 统一使用 `src/utils/logger.ts` 导出的 `logger`，调用 `logger.info(scope, event, message, context)`；scope 只能是 `logging.ts` 里 `LOG_SCOPES` 的键。不要新增 `useLog.getState().addLog` 或裸 `console.log` 业务日志。
+- `logger` 会自动脱敏 password/token/secret/cert 等字段，但不要主动把凭据、证书、token、一次性 ticket 放进 context 或 message。
+- 页面日志只保存在内存（最近 1000 条），刷新清空。
+
+## 测试
+
+- 只有 `UserScript` 有自动测试：Node 原生 `node:test` + `.mjs`，直接 import `.ts`（依赖 Node 的类型剥离）。
+- **Node 严格 strip-only 限制**：测试会被 Node 直接执行 `.ts` 源文件，不能使用 TypeScript 参数属性（`constructor(public readonly x)`）、`enum` 等需要类型转换的语法，否则测试直接报 `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`。改用显式类字段/普通常量。
+- 测试通过 `module.registerHooks` stub 模块（`./env`、`./nativeFunctions`、`./credentials` 等），不要依赖真实网络、真实 Electron 或用户账号。凭据存储测试用 `fake-indexeddb`（devDependency），它只模拟 IndexedDB，不进产物。
+- 改动助手/保活逻辑后至少跑对应测试文件；改公共模块（logger/credentials）后跑 `npm test` 全量。`ElectronApp` 没有自动测试，改 main/preload 后必须 `npm run build` 并实际启动客户端检查。
+- 手动联调账号来自本地未跟踪 `.env` 的 `CTYUNPC_USERNAME` / `CTYUNPC_PASSWORD`，只用于本地登录验证，绝不能提交或写进测试/日志。
+
+## 发布
+
+- `UserScript/package.json` 的 `version` 是日期格式（如 `2026.09.16`），会写入油猴脚本元信息；`ElectronApp/package.json` 是 `vX.Y.Z` 应用版本。
+- 发布靠 tag：`git tag vX.Y.Z && git push origin vX.Y.Z`。CI（`.github/workflows/release.yml`）会构建用户脚本并推送到 `dist` 分支，再构建 Windows x64 安装包/便携版上传 Release。
+- CI 没有 lint/test 步骤；发布前本地至少跑两个包的 `npm run build` 和 `UserScript` 的 `npm test`。不要手动修改 `dist` 分支或提交 `UserScript/dist`。
+
+## 本地文件与提交
+
+- `docs/` 和 `.env` 已在根 `.gitignore` 忽略；验证截图/运行记录放 `docs/verification/` 但不要提交。`node_modules/`、`out/`、`dist/`、`package-lock.json` 均已忽略。
+- 提交信息沿用仓库风格：`type(scope): summary`（如 `feat(userscript): ...`、`fix(electron): ...`、`docs: ...`）。
+- 代码中的 UI 文案、日志、注释使用简体中文；标识符使用英文。
