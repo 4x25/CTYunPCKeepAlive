@@ -46,6 +46,13 @@ npm run dev
 
 此时 Electron 会优先加载本地 `UserScript` 开发服务。
 
+需要通过 CDP 联调客户端窗口时：
+
+```bash
+npm run dev -- --remoteDebuggingPort 9222
+agent-browser --session ctyun-client connect 9222
+```
+
 ## 构建
 
 本项目仅维护 Windows 发布产物。
