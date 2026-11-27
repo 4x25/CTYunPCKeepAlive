@@ -5,6 +5,7 @@ import { hookWindow } from "./utils";
 import { unsafeWindow } from "$";
 import { appVersion, scriptVersion, isElectronClient } from "./utils/env";
 import { logger } from "./utils/logger";
+import { installCredentialCapture } from "./utils/credential-capture";
 import "./main.less";
 
 // 移除冗余属性
@@ -17,6 +18,9 @@ try {
   logger.error("app", "app.initialization_failed", "页面环境初始化失败", { error });
   throw error;
 }
+
+const stopCredentialCapture = installCredentialCapture();
+if (import.meta.hot) import.meta.hot.dispose(stopCredentialCapture);
 
 ReactDOM.createRoot(
   (() => {
