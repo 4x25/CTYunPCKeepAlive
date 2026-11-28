@@ -1,4 +1,4 @@
-import { IDesktopInfo } from "../utils";
+import type { IDesktopInfo } from "../utils";
 
 export enum UseStatus {
   CONTROLLING = "20", // 20-运行中（其他端正在远控中）
@@ -71,12 +71,45 @@ interface ICTYun {
   exit(): void;
 }
 
+export interface IDesktopPageQuery {
+  getCnt: number;
+  desktopTypes: string[];
+  desktopStateFilter: string;
+}
+
+export interface ICTYunDesktop {
+  getDesktopPageList(props: IDesktopPageQuery): Promise<IDesktopListItem[]>;
+  getDesktopList(): Promise<IDesktopListItem[]>;
+  createDesktopConnection(desktop: IDesktopListItem): Promise<void>;
+  deleteDesktopConnection(id: string): Promise<void>;
+  connectDesktop(id: string): Promise<{
+    connectionInfo: {
+      desktopInfo: IDesktopInfo;
+    };
+  }>;
+}
+
+export interface ICTYunAuth {
+  /** 官方退出登录：清理会话、认证缓存并跳转登录页 */
+  logout(options?: { quiet?: boolean }): Promise<void> | void;
+}
+
+export interface ICTYunSDKApp {
+  clink: ICTYun;
+  auth?: ICTYunAuth;
+  desktop: ICTYunDesktop;
+}
+
+export interface ICTYunDialog {
+  open(name: string, options?: unknown): void;
+}
+
 declare global {
   interface HTMLElement {
     __vue_app__?: {
       config: {
         globalProperties: {
-          $dialog: { open: (name: string) => void };
+          $dialog?: ICTYunDialog;
         };
       };
     };
@@ -85,28 +118,7 @@ declare global {
   interface Window {
     CTYunPCKeepAliveAppVersion: string;
     ctct: { identify: Function; init: Function; track: Function };
-    __APP__: {
-      clink: ICTYun;
-      auth?: {
-        /** 官方退出登录：清理会话、认证缓存并跳转登录页 */
-        logout: (options?: { quiet?: boolean }) => Promise<void> | void;
-      };
-      desktop: {
-        getDesktopPageList: (props: {
-          getCnt: 20;
-          desktopTypes: ["1", "2001", "2002"];
-          desktopStateFilter: "";
-        }) => Promise<Array<IDesktopListItem>>;
-        getDesktopList: () => Promise<Array<IDesktopListItem>>;
-        createDesktopConnection: (desktop: IDesktopListItem) => Promise<void>;
-        deleteDesktopConnection: (id: string) => Promise<void>;
-        connectDesktop: (id: string) => Promise<{
-          connectionInfo: {
-            desktopInfo: IDesktopInfo;
-          };
-        }>;
-      };
-    };
+    __APP__: ICTYunSDKApp;
   }
 }
 

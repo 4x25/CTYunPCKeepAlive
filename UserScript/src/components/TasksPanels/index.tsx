@@ -21,6 +21,7 @@ import {
   todayDone,
 } from "../../utils/task-summary";
 import type { TasksDashboardState } from "../../hooks/useTasksDashboard";
+import { hasOfficialDialog, openOfficialDialog } from "../../utils/ctyun-sdk";
 import "./index.less";
 
 interface TaskItemView {
@@ -116,13 +117,10 @@ function tokenItem(task: TokenTask): TaskItemView {
 }
 
 function openPointCenter() {
-  document
-    .getElementById("app")
-    ?.__vue_app__?.config.globalProperties.$dialog.open("point");
+  openOfficialDialog("point");
 }
 
-const pointCenterAvailable = () =>
-  typeof document.getElementById("app")?.__vue_app__?.config.globalProperties.$dialog.open === "function";
+const pointCenterAvailable = () => hasOfficialDialog();
 
 export const PointsPanel: FC<{ state: TasksDashboardState }> = ({ state }) => {
   const done = todayDone(state.points.tasks);

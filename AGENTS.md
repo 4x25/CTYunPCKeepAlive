@@ -70,7 +70,7 @@ agent-browser --session ctyun-client connect 9222
 
 ### 官方页面依赖
 
-- `UserScript` 依赖天翼云页面结构和官方 `main.*` bundle：`src/layouts/ExternalLayout/useCTYunSDK.ts` 会下载官方脚本、定点替换 mount 逻辑并暴露 `window.__APP__`。官方页面改版后，选择器和替换字符串可能需要同步调整。
+- `UserScript` 依赖天翼云页面结构和官方 `main.*` bundle：`src/layouts/ExternalLayout/useCTYunSDK.ts` 优先通过 `src/utils/ctyun-sdk.ts` 复用官方页面的 webpack 运行时，定位 Inversify 容器并解析 `desktop` / `clink` / `auth` 单例写入 `window.__APP__`；运行时入口不可用时才回退到下载官方脚本、定点替换 mount 逻辑的旧方案。官方页面改版后，容器/服务探测规则和兜底替换字符串可能需要同步调整。
 - 云智助手功能依赖跨域 iframe document 访问，**仅在 Electron 内可用**；Electron 的 `webSecurity: false` 是该能力的前提，不要移除。
 - 客户端识别：preload 注入 `window.CTYunPCKeepAliveAppVersion`，脚本再结合 UA 的 `Electron/` 判断 `isElectronClient`（`src/utils/env.ts`）。
 

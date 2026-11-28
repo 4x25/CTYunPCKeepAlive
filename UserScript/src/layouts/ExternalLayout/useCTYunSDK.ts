@@ -1,58 +1,81 @@
 import { unsafeWindow } from "$";
 import { useEffect, useRef } from "react";
 import { useExternal, useRequest } from "ahooks";
-import { fetch } from "../../utils/nativeFunctions";
+import { fetch, setTimeout, clearTimeout } from "../../utils/nativeFunctions";
 import { logger } from "../../utils/logger";
+import {
+  acquireCTYunRuntime,
+  createPatchedSDKUrl,
+  isCTYunSDKApp,
+  type SDKWindow,
+} from "../../utils/ctyun-sdk";
+
+const RUNTIME_TIMEOUT_MS = 20_000;
+const SERVICE_WAIT_MS = 5_000;
 
 export default function useCTYunSDK() {
   const startedAt = useRef(Date.now());
-  const stage = useRef("查找官方脚本");
+  const stage = useRef("获取官方运行时");
   const reported = useRef("");
+  const win = (unsafeWindow || window) as SDKWindow;
+
   const { data, error } = useRequest(async () => {
     startedAt.current = Date.now();
-    stage.current = "查找官方脚本";
-    const scriptUrl = document.querySelector('script[src*="main."]')?.getAttribute("src");
-    if (!scriptUrl) throw new Error("未找到官方 main 脚本");
-    stage.current = "下载官方脚本";
-    const response = await fetch(scriptUrl);
-    if (!response.ok) throw new Error(`官方脚本下载失败：HTTP ${response.status}`);
-    let jsCode = await response.text();
-    stage.current = "注入 SDK 接口";
-    if (!jsCode.includes('.mount("#app")') || !/\w+\.kL\.get\(\w+\.Q\)/.test(jsCode)) {
-      throw new Error("官方脚本结构发生变化，SDK 注入位置未匹配");
+    stage.current = "获取官方运行时";
+
+    try {
+      const app = await acquireCTYunRuntime(win, {
+        timeoutMs: RUNTIME_TIMEOUT_MS,
+        waitMs: SERVICE_WAIT_MS,
+        timers: { setTimeout, clearTimeout },
+      });
+      win.__APP__ = app;
+      return { source: "runtime" as const, url: undefined };
+    } catch (runtimeError) {
+      stage.current = "回退到补丁脚本";
+      logger.warn("sdk", "sdk.runtime_unavailable", "无法从官方运行时获取 SDK，回退到补丁脚本", {
+        error: runtimeError,
+      });
+      stage.current = "下载官方脚本";
+      const url = await createPatchedSDKUrl(fetch, document);
+      stage.current = "加载 SDK";
+      return { source: "patched" as const, url };
     }
-    jsCode = jsCode
-      .replace('.mount("#app")', ".version")
-      .replace(/\w+\.kL\.get\(\w+\.Q\)/, (str) => `(window.__APP__ = ${str})`);
-    const blob = new Blob([jsCode], { type: "application/javascript" });
-    const blobUrl = URL.createObjectURL(blob);
-    stage.current = "加载 SDK";
-    return blobUrl;
   });
 
-  const status = useExternal(data, {
-    type: "js",
-  });
+  const externalStatus = useExternal(data?.url, { type: "js" });
+  const app = win.__APP__;
 
-  const app = (unsafeWindow || window).__APP__;
-  const valid = typeof app?.desktop?.getDesktopPageList === "function" && typeof app?.clink?.run === "function";
-  const result = error || status === "error" || status === "ready" && !valid ? "error" : status;
+  let result: "loading" | "ready" | "error" = "loading";
+  if (error || externalStatus === "error") {
+    result = "error";
+  } else if (data?.source === "runtime") {
+    result = isCTYunSDKApp(app) ? "ready" : "error";
+  } else if (data?.source === "patched" && externalStatus === "ready") {
+    result = isCTYunSDKApp(app) ? "ready" : "error";
+  }
 
   useEffect(() => {
-    if (result !== "ready" && result !== "error") return;
-    const key = `${data}:${result}:${String(error)}`;
+    if (result === "loading") return;
+    const key = `${data?.source}:${result}:${String(error)}`;
     if (reported.current === key) return;
     reported.current = key;
     const durationMs = Date.now() - startedAt.current;
     if (result === "ready") {
-      logger.info("sdk", "sdk.ready", "云电脑 SDK 已就绪", { durationMs });
+      logger.info("sdk", "sdk.ready", "云电脑 SDK 已就绪", { durationMs, source: data?.source });
     } else {
       logger.error("sdk", "sdk.failed", "云电脑 SDK 初始化失败", {
-        stage: stage.current, durationMs,
-        error: error ?? new Error(status === "ready" ? "SDK 已加载，但桌面或连接接口缺失" : "SDK 脚本加载失败"),
+        stage: stage.current,
+        durationMs,
+        source: data?.source,
+        error: error ?? new Error(
+          data?.source === "patched" && externalStatus === "ready"
+            ? "SDK 已加载，但桌面或连接接口缺失"
+            : "SDK 脚本加载失败",
+        ),
       });
     }
-  }, [data, error, result, status]);
+  }, [data?.source, error, externalStatus, result]);
 
   return result;
 }
