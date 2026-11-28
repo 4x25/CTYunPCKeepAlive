@@ -17,18 +17,43 @@ main#CTYunPCKeepAlive {
     align-items: center;
     justify-content: space-between;
     overflow: hidden;
+    min-width: 0;
     padding: 20px 16px;
     background-color: #fff;
     border-radius: 12px;
     animation: slideYIn 0.3s ease-in;
 
+    > .ant-flex {
+      flex: 1;
+      min-width: 0;
+    }
+
+    > .ant-btn {
+      flex-shrink: 0;
+    }
+
     &-name {
+      display: flex;
+      max-width: 100%;
+      min-width: 0;
       font-size: 14px;
       font-weight: 500;
       line-height: 24px;
       text-overflow: ellipsis;
       overflow: hidden;
       white-space: nowrap;
+
+      .ant-space-item:first-child {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .ant-space-item:last-child {
+        flex-shrink: 0;
+      }
     }
 
     &-code {
