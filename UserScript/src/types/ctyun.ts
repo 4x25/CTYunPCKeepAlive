@@ -87,6 +87,10 @@ declare global {
     ctct: { identify: Function; init: Function; track: Function };
     __APP__: {
       clink: ICTYun;
+      auth?: {
+        /** 官方退出登录：清理会话、认证缓存并跳转登录页 */
+        logout: (options?: { quiet?: boolean }) => Promise<void> | void;
+      };
       desktop: {
         getDesktopPageList: (props: {
           getCnt: 20;

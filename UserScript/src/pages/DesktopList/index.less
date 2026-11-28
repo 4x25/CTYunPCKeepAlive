@@ -4,14 +4,118 @@
 }
 
 main#CTYunPCKeepAlive {
-  .desktop-list {
-    padding: 12px;
+  .workbench {
+    box-sizing: border-box;
+    display: flex;
     width: 100%;
     height: 100%;
+    padding: 8px 8px 0;
     background-image: url("https://deskcdn.ctyun.cn/pccdnstatic/imgs/bg1-mobile.3bef36be575f72b41962.png");
+    background-position: center;
+    background-size: cover;
+  }
 
-    .desktop + .desktop {
-      margin-top: 12px;
+  .workbench__tabs.ant-tabs {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  .workbench__tabs > .ant-tabs-nav {
+    flex: none;
+    margin: 0 0 8px;
+    padding: 2px 6px;
+    background: rgba(255, 255, 255, 0.94);
+    border-radius: 10px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  }
+
+  .workbench__tabs > .ant-tabs-nav::before {
+    border-bottom: 0;
+  }
+
+  .workbench__tabs .ant-tabs-body-holder {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-bottom: 16px;
+  }
+
+  .workbench__tabs .ant-tabs-body {
+    width: 100%;
+  }
+
+  .workbench__tabs .ant-tabs-tab {
+    padding: 4px 2px;
+    margin: 0 6px 0 0 !important;
+    font-size: 11px;
+  }
+
+  .workbench__tabs .ant-tabs-tab + .ant-tabs-tab {
+    margin-left: 0;
+  }
+
+  .workbench__tabs .ant-tabs-tab-icon {
+    display: inline-flex;
+    align-items: center;
+    margin-inline-end: 3px;
+  }
+
+  .workbench__tabs .ant-tabs-tab .anticon {
+    font-size: 13px;
+  }
+
+  .workbench-tab-label {
+    white-space: nowrap;
+  }
+
+  .workbench-tab-timer.ant-progress {
+    display: inline-flex;
+    margin: 0;
+    line-height: 1;
+    vertical-align: middle;
+  }
+
+  .workbench-actions .ant-btn {
+    width: 24px;
+    min-width: 24px;
+    padding: 0;
+  }
+
+  @media (min-width: 720px) {
+    .workbench {
+      padding: 12px 12px 0;
+    }
+
+    .workbench__tabs .ant-tabs-tab {
+      padding: 6px 4px;
+      margin: 0 16px 0 0 !important;
+      font-size: 13px;
+    }
+
+    .workbench__tabs .ant-tabs-tab-icon {
+      margin-inline-end: 6px;
+    }
+
+    .workbench__tabs .ant-tabs-tab .anticon {
+      font-size: 15px;
+    }
+
+    .workbench-actions .ant-btn {
+      width: 28px;
+      min-width: 28px;
+    }
+  }
+
+  @media (min-width: 920px) {
+    .workbench__tabs .ant-tabs-body {
+      max-width: 900px;
+      margin: 0 auto;
     }
   }
 }
