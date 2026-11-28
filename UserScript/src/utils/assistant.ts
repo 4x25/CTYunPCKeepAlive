@@ -204,6 +204,13 @@ export function invalidateAssistantAccount() {
   logger.info("assistant", "assistant.account.changed", "主站凭据已更新，助手会话需要重新绑定");
 }
 
+/** 使当前助手账号绑定失效；下一次登录检查会走 resetAssistantSession 清理旧认证后再登录。 */
+export function invalidateAssistantSession() {
+  localStorage.removeItem(SESSION_BINDING_KEY);
+  useAssistant.setState({ status: "idle", message: "助手登录状态已失效，任务时将重新登录" });
+  logger.warn("assistant", "assistant.session.invalidated", "助手会话已标记失效，下次任务将重新登录");
+}
+
 export function handleCredentialFailure() {
   localStorage.removeItem(SESSION_BINDING_KEY);
   const message = "主站凭据加密保存失败，请重新使用账号密码登录主站";
@@ -444,6 +451,8 @@ export function ensureAssistantSession(options: {
   runId?: string;
   source?: TriggerSource;
   reportFailure?: boolean;
+  /** 等待当前登录检查结束后重新发起一次；用于 401 失效绑定后的强制复位 */
+  forceReset?: boolean;
 } = {}): Promise<void> {
   if (loginFlight) {
     const revision = sessionIdentity();
@@ -451,6 +460,12 @@ export function ensureAssistantSession(options: {
       return loginFlight.promise.catch(() => {}).then(() => {
         if (revision) assertCredentialRevision(revision);
         return ensureAssistantSession(options);
+      });
+    }
+    if (options.forceReset) {
+      return loginFlight.promise.catch(() => {}).then(() => {
+        if (revision) assertCredentialRevision(revision);
+        return ensureAssistantSession({ ...options, forceReset: false, refresh: true });
       });
     }
     if (options.reportFailure === false) {

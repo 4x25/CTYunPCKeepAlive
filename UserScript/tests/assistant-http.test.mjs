@@ -10,7 +10,7 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { isAssistantHttpReady, sendAssistantMessage } = await import("../src/utils/assistant-http.ts");
+const { isAssistantHttpReady, requestAssistantJson, sendAssistantMessage } = await import("../src/utils/assistant-http.ts");
 
 function fixture() {
   const store = {
@@ -21,10 +21,10 @@ function fixture() {
   const modules = {
     auth: { getter() { void "ylauon"; return "Bearer fixture-token"; } },
     signing: {
-      headers({ headers, data }) {
+      headers({ headers, params, data }) {
         void "YL-Main-Version"; void "YL-Product-Id";
-        assert.equal(JSON.parse(data).messages[0].content, "fixture question");
-        return { ...headers, "Web-Signature": "fixture-signature" };
+        if (data) assert.equal(JSON.parse(data).messages[0].content, "fixture question");
+        return { ...headers, "Web-Signature": "fixture-signature", ...(params ? { "Web-Params": JSON.stringify(params) } : {}) };
       },
       url(value) { return value.replace("/ai/portal/v", "/ai/portal/wenc/v"); },
     },
@@ -76,6 +76,73 @@ test("来源不符、SDK 缺失和签名跳转外域均在发送前失败", asyn
   const other = fixture();
   other.modules.signing.url = function (value) { void "/ai/portal/wenc/v"; return value.replace("eaichat.ctyun.cn", "example.invalid"); };
   await assert.rejects(sendAssistantMessage(other.win, "fixture question"), /接口地址不匹配/);
+});
+
+test("Token 中心 GET 请求带上参数与签名并解析 JSON", async () => {
+  const { win } = fixture();
+  win.fetch = async function (url, init) {
+    assert.equal(this, win, "使用 iframe 的 fetch 上下文");
+    assert.equal(
+      url,
+      "https://eaichat.ctyun.cn/ai/portal/wenc/v1/cp/mgr/api/openApi/marketing/api/userPoints/getTaskList?displayTypes=5",
+    );
+    assert.equal(init.method, "GET");
+    assert.equal(init.credentials, "include");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.headers["Web-Params"], JSON.stringify({ displayTypes: 5 }));
+    assert.equal(init.headers["Web-Signature"], "fixture-signature");
+    assert.equal(init.headers["YL-Authorization"], "Bearer fixture-token");
+    return new Response(
+      JSON.stringify({ resultCode: 0, data: { code: 0, data: [{ taskDefId: 3001 }] } }),
+      { headers: { "content-type": "application/json" } },
+    );
+  };
+  const result = await requestAssistantJson(
+    win,
+    "/ai/portal/v1/cp/mgr/api/openApi/marketing/api/userPoints/getTaskList",
+    { displayTypes: 5 },
+  );
+  assert.deepEqual(result, { resultCode: 0, data: { code: 0, data: [{ taskDefId: 3001 }] } });
+});
+
+test("助手 JSON 接口拒绝非助手路径、业务失败与非法地址", async () => {
+  const { win } = fixture();
+  await assert.rejects(requestAssistantJson(win, "/api/other"), /路径不匹配/);
+  win.fetch = async () => new Response(
+    JSON.stringify({ resultCode: 500, resultMsg: "fixture failure" }),
+    { headers: { "content-type": "application/json" } },
+  );
+  await assert.rejects(requestAssistantJson(win, "/ai/portal/v1/platform/cp/usage/summry"), /fixture failure/);
+
+  const other = fixture();
+  other.modules.signing.url = function (value) {
+    void "/ai/portal/wenc/v";
+    return value.replace("eaichat.ctyun.cn", "example.invalid");
+  };
+  await assert.rejects(requestAssistantJson(other.win, "/ai/portal/v1/platform/cp/usage/summry"), /接口地址不匹配/);
+});
+
+test("助手 JSON 接口的 HTTP 401、超时和非法 JSON 有明确分类", async () => {
+  const unauthorized = fixture();
+  unauthorized.win.fetch = async () => new Response("", { status: 401 });
+  await assert.rejects(
+    requestAssistantJson(unauthorized.win, "/ai/portal/v1/platform/cp/usage/summry"),
+    (error) => error.kind === "unauthorized" && error.retryableAuth === true,
+  );
+
+  const timeout = fixture();
+  timeout.win.fetch = () => new Promise(() => {});
+  await assert.rejects(
+    requestAssistantJson(timeout.win, "/ai/portal/v1/platform/cp/usage/summry", {}, { timeoutMs: 5 }),
+    (error) => error.kind === "timeout",
+  );
+
+  const invalidJson = fixture();
+  invalidJson.win.fetch = async () => new Response("not json", { headers: { "content-type": "text/plain" } });
+  await assert.rejects(
+    requestAssistantJson(invalidJson.win, "/ai/portal/v1/platform/cp/usage/summry"),
+    (error) => error.kind === "protocol",
+  );
 });
 
 test("HTTP 与响应读取有统一超时，未知结果不伪装为鉴权重试", async () => {

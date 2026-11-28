@@ -1,5 +1,6 @@
 import { abortable, AssistantHttpError, readAssistantResponse } from "./assistant-response";
 import { ASSISTANT_ORIGIN } from "./assistant-auth";
+import { upstreamMessage } from "./errors";
 
 const CHAT_PATH = "/ai/portal/v3/openai/chat/completions";
 type AnyFunction = (...args: any[]) => any;
@@ -8,7 +9,11 @@ type WebpackRuntime = ((id: string) => Record<string, unknown>) & {
 };
 interface AssistantRuntime {
   authorization: () => string;
-  sign: (input: { headers: Record<string, string>; data: string }) => Record<string, string>;
+  sign: (input: {
+    headers: Record<string, string>;
+    params?: Record<string, unknown>;
+    data?: string | null;
+  }) => Record<string, string>;
   url: (value: string) => string;
   store: { state: Record<string, any>; getters: Record<string, unknown> };
 }
@@ -135,6 +140,132 @@ export async function sendAssistantMessage(
       throw new AssistantHttpError("network", "助手 HTTP 请求失败，结果未确认");
     }
     return await readAssistantResponse(response, controller.signal);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+/**
+ * 在助手 iframe 内发起带登录态和签名的只读 JSON 请求。
+ * Token 中心（#/aitoken）与助手共用同一套 webpack 运行时和接口签名。
+ */
+export async function requestAssistantJson(
+  win: Window,
+  path: string,
+  params: Record<string, unknown> = {},
+  options: { timeoutMs?: number } = {},
+): Promise<unknown> {
+  if (!path.startsWith("/ai/portal/")) {
+    throw new AssistantHttpError("configuration", "助手接口路径不匹配");
+  }
+  let runtime: AssistantRuntime;
+  try {
+    runtime = getRuntime(win);
+  } catch (error) {
+    if (error instanceof AssistantHttpError) throw error;
+    throw new AssistantHttpError("configuration", "助手接口 SDK 初始化失败");
+  }
+  let authorization: string;
+  try {
+    authorization = runtime.authorization();
+  } catch {
+    throw new AssistantHttpError("configuration", "助手登录状态读取失败");
+  }
+  if (!authorization) throw new AssistantHttpError("unauthorized", "助手登录凭证已失效", 401, true);
+
+  const device = runtime.store.state.ipcRendererData || {};
+  const tenant = runtime.store.state.userInfo?.userConfig?.currentTenantIdStr;
+  let headers: Record<string, string>;
+  try {
+    headers = runtime.sign({
+      headers: Object.fromEntries(Object.entries({
+        Accept: "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "x-eai-xuid": device.xuid,
+        "x-eai-env": device.env,
+        "x-eai-version": device.versionCode,
+        "x-user-agent": device.xua || navigator.userAgent,
+        "x-eai-source": "web-eai",
+        "x-eai-tenant-id": tenant,
+        "x-eai-env-code": device.private_env_code,
+        "x-eai-gw-code": device.gw_env_code,
+        "YL-Authorization": authorization,
+      }).filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => [key, String(value)])),
+      params,
+      data: null,
+    });
+  } catch {
+    throw new AssistantHttpError("configuration", "助手接口签名失败");
+  }
+
+  let url: URL;
+  try {
+    url = new URL(runtime.url(`${ASSISTANT_ORIGIN}${path}`));
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
+    }
+  } catch {
+    throw new AssistantHttpError("configuration", "助手接口地址不可用");
+  }
+  if (
+    url.origin !== ASSISTANT_ORIGIN || url.username || url.password ||
+    !url.pathname.startsWith("/ai/portal/")
+  ) {
+    throw new AssistantHttpError("configuration", "助手接口地址不匹配");
+  }
+
+  const iframeWindow = win as Window & typeof globalThis;
+  const controller = new iframeWindow.AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
+  try {
+    let response: Response;
+    try {
+      response = await abortable(win.fetch(url.href, {
+        method: "GET",
+        credentials: "include",
+        redirect: "error",
+        headers,
+        signal: controller.signal,
+      }), controller.signal);
+    } catch (error) {
+      if (error instanceof AssistantHttpError) {
+        if (error.kind === "timeout") throw new AssistantHttpError("timeout", "助手接口请求超时");
+        throw error;
+      }
+      if (controller.signal.aborted) throw new AssistantHttpError("timeout", "助手接口请求超时");
+      throw new AssistantHttpError("network", "助手接口请求失败");
+    }
+    if (response.status === 401) {
+      void response.body?.cancel().catch(() => {});
+      throw new AssistantHttpError("unauthorized", "助手登录状态失效", 401, true);
+    }
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new AssistantHttpError("http", `助手接口请求失败（${response.status}）`, response.status);
+    }
+    let text: string;
+    try {
+      text = await response.text();
+    } catch {
+      if (controller.signal.aborted) throw new AssistantHttpError("timeout", "助手接口响应超时");
+      throw new AssistantHttpError("network", "助手接口响应中断");
+    }
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      throw new AssistantHttpError("protocol", "助手接口返回的不是 JSON", response.status);
+    }
+    if (json && typeof json === "object" && !Array.isArray(json)) {
+      const body = json as Record<string, unknown>;
+      const resultCode = Number(body.resultCode);
+      if (Number.isFinite(resultCode) && resultCode !== 0) {
+        const message = upstreamMessage(body.resultMsg, "助手接口返回业务失败");
+        throw new AssistantHttpError("business", message, response.status);
+      }
+    }
+    return json;
   } finally {
     clearTimeout(timer);
     controller.abort();
