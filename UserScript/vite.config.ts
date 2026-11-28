@@ -14,6 +14,8 @@ export default defineConfig({
         name: "天翼云电脑续命工具",
         match: ["https://pc.ctyun.cn/"],
         "run-at": "document-body",
+        grant: ["unsafeWindow", "GM_xmlhttpRequest"],
+        connect: ["desk.ctyun.cn"],
         updateURL: `${pageUrl}/user-script.user.js`,
         downloadURL: `${pageUrl}/user-script.user.js`,
       },
