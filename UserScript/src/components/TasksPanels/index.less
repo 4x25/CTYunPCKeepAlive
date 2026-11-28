@@ -1,0 +1,207 @@
+main#CTYunPCKeepAlive {
+  .tasks-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    padding: 10px 12px 12px;
+    background: rgba(255, 255, 255, 0.96);
+    border-radius: 12px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+  }
+
+  .tasks-panel__toolbar {
+    min-height: 24px;
+  }
+
+  .tasks-panel__updated {
+    font-size: 11px;
+    color: rgba(0, 0, 0, 0.45);
+    white-space: nowrap;
+  }
+
+  .dashboard-alert {
+    margin: 0;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .dashboard-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 16px;
+    padding: 0 2px 4px;
+  }
+
+  .dashboard-point-totals {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 18px;
+    min-width: 0;
+  }
+
+  .dashboard-point-total,
+  .dashboard-token-available {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .dashboard-summary-label {
+    overflow: hidden;
+    font-size: 11px;
+    color: rgba(0, 0, 0, 0.45);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dashboard-point-value {
+    font-size: 24px;
+    font-weight: 600;
+    line-height: 1.15;
+    color: rgba(0, 0, 0, 0.88);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dashboard-token-value {
+    font-size: 26px;
+    font-weight: 600;
+    line-height: 1.1;
+    color: rgba(0, 0, 0, 0.88);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dashboard-summary-progress {
+    flex: 1 1 160px;
+    min-width: 140px;
+  }
+
+  .dashboard-summary-progress__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+
+  .dashboard-summary-number {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: rgba(0, 0, 0, 0.45);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dashboard-summary-bar {
+    margin: 0;
+    line-height: 1;
+  }
+
+  .dashboard-task-list {
+    padding-top: 2px;
+    border-top: 1px solid #f0f0f0;
+  }
+
+  .dashboard-task-list__title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 4px 3px;
+    font-size: 10px;
+    font-weight: 500;
+    color: rgba(0, 0, 0, 0.55);
+  }
+
+  .dashboard-task-list__count {
+    font-weight: 400;
+    color: rgba(0, 0, 0, 0.35);
+  }
+
+  .dashboard-task {
+    padding: 6px 4px;
+    border-top: 1px solid #f5f5f5;
+  }
+
+  .dashboard-task__head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .task-name-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    font-size: 12px;
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .task-cycle-tag {
+    flex-shrink: 0;
+    margin-inline-end: 0;
+    padding-inline: 5px;
+    font-size: 10px;
+    line-height: 16px;
+  }
+
+  .task-status-tag {
+    flex-shrink: 0;
+    margin-inline-end: 0;
+    font-size: 11px;
+    line-height: 18px;
+  }
+
+  .dashboard-task__meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    margin-top: 1px;
+    padding-left: 0;
+  }
+
+  .task-meta-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+    font-size: 11px;
+    color: rgba(0, 0, 0, 0.45);
+  }
+
+  .task-meta-label {
+    flex-shrink: 0;
+    color: rgba(0, 0, 0, 0.35);
+  }
+
+  .task-reward {
+    overflow: hidden;
+    color: #d46b08;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .task-progress-text {
+    overflow: hidden;
+    color: rgba(0, 0, 0, 0.55);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .task-progress-bar {
+    margin: 2px 0 0;
+    line-height: 1;
+  }
+
+  .dashboard-task-empty {
+    padding: 18px 4px 14px;
+    font-size: 12px;
+    color: rgba(0, 0, 0, 0.35);
+    text-align: center;
+  }
+}
