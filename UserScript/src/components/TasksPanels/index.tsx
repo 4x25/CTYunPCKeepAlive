@@ -1,5 +1,5 @@
 import { FC, ReactNode } from "react";
-import { Alert, Button, Flex, Progress, Spin, Tag } from "antd";
+import { Alert, Button, Flex, Progress, Spin, Switch, Tag, Tooltip } from "antd";
 import { GiftOutlined } from "@ant-design/icons";
 import type { PointTask, TokenTask } from "../../types/dashboard";
 import type { StatusBadge } from "../../utils/task-summary";
@@ -20,7 +20,20 @@ import {
   tokenUsageText,
   todayDone,
 } from "../../utils/task-summary";
+import {
+  pointTaskCanRun,
+  pointTaskIsComplete,
+  pointTaskKey,
+  pointTaskKind,
+  pointTaskNeedsAction,
+  tokenTaskIsComplete,
+  tokenTaskKey,
+  tokenTaskKind,
+  tokenTaskNeedsAction,
+} from "../../utils/task-automation";
+import { isElectronClient } from "../../utils/env";
 import type { TasksDashboardState } from "../../hooks/useTasksDashboard";
+import type { TaskAutomationControls } from "../../hooks/useTaskAutomation";
 import { hasOfficialDialog, openOfficialDialog } from "../../utils/ctyun-sdk";
 import "./index.less";
 
@@ -33,6 +46,8 @@ interface TaskItemView {
   percent: number;
   progressHidden: boolean;
   status: StatusBadge;
+  autoKey: string | null;
+  actionable: boolean;
 }
 
 const PanelToolbar: FC<{ updatedDate: number; extra?: ReactNode }> = ({ updatedDate, extra }) => (
@@ -44,11 +59,13 @@ const PanelToolbar: FC<{ updatedDate: number; extra?: ReactNode }> = ({ updatedD
   </Flex>
 );
 
-const TaskList: FC<{ items: TaskItemView[]; loading: boolean; empty: string }> = ({
-  items,
-  loading,
-  empty,
-}) => (
+const TaskList: FC<{
+  items: TaskItemView[];
+  loading: boolean;
+  empty: string;
+  automation: TaskAutomationControls;
+  onRun: (taskDefId: number) => void;
+}> = ({ items, loading, empty, automation, onRun }) => (
   <Spin spinning={loading}>
     <div className="dashboard-task-list">
       <div className="dashboard-task-list__title">
@@ -56,33 +73,62 @@ const TaskList: FC<{ items: TaskItemView[]; loading: boolean; empty: string }> =
         <span className="dashboard-task-list__count">{items.length}</span>
       </div>
       {items.length ? (
-        items.map((item) => (
-          <div className="dashboard-task" key={item.key}>
-            <div className="dashboard-task__head">
-              <span className="task-name-text" title={item.name}>{item.name}</span>
-              {item.cycle && <Tag className="task-cycle-tag">{item.cycle}</Tag>}
-              <Tag color={item.status.color} className="task-status-tag">{item.status.label}</Tag>
+        items.map((item) => {
+          const running = item.autoKey != null && automation.runningKeys.has(item.autoKey);
+          return (
+            <div className="dashboard-task" key={item.key}>
+              <div className="dashboard-task__head">
+                <span className="task-name-text" title={item.name}>{item.name}</span>
+                {item.autoKey ? (
+                  <Tooltip title="开启后自动完成该任务">
+                    <Switch
+                      className="task-auto-switch"
+                      size="small"
+                      aria-label={`自动完成${item.name}`}
+                      checked={automation.isAutoEnabled(item.autoKey)}
+                      checkedChildren="自动"
+                      unCheckedChildren="自动"
+                      onChange={(checked) => automation.setAutoEnabled(item.autoKey!, checked)}
+                    />
+                  </Tooltip>
+                ) : item.cycle ? (
+                  <Tag className="task-cycle-tag">{item.cycle}</Tag>
+                ) : null}
+                {item.actionable ? (
+                  <Button
+                    className="task-action-button"
+                    type="primary"
+                    size="small"
+                    loading={running}
+                    onClick={() => onRun(item.key)}
+                  >
+                    去完成
+                  </Button>
+                ) : (
+                  <Tag color={item.status.color} className="task-status-tag">{item.status.label}</Tag>
+                )}
+              </div>
+              <div className="dashboard-task__meta">
+                <span className="task-meta-item">
+                  <span className="task-meta-label">奖励</span>
+                  <span className="task-reward" title={item.reward}>{item.reward}</span>
+                </span>
+                <span className="task-meta-item">
+                  <span className="task-meta-label">进度</span>
+                  <span className="task-progress-text" title={item.progress}>{item.progress}</span>
+                </span>
+              </div>
+              {!item.progressHidden && (
+                <Progress
+                  className="task-progress-bar"
+                  percent={item.percent}
+                  showInfo={false}
+                  size="small"
+                />
+              )}
             </div>
-            <div className="dashboard-task__meta">
-              <span className="task-meta-item">
-                <span className="task-meta-label">奖励</span>
-                <span className="task-reward" title={item.reward}>{item.reward}</span>
-              </span>
-              <span className="task-meta-item">
-                <span className="task-meta-label">进度</span>
-                <span className="task-progress-text" title={item.progress}>{item.progress}</span>
-              </span>
-            </div>
-            {!item.progressHidden && (
-              <Progress
-                className="task-progress-bar"
-                percent={item.percent}
-                showInfo={false}
-                size="small"
-              />
-            )}
-          </div>
-        ))
+          );
+        })
       ) : (
         <div className="dashboard-task-empty">{empty}</div>
       )}
@@ -91,6 +137,11 @@ const TaskList: FC<{ items: TaskItemView[]; loading: boolean; empty: string }> =
 );
 
 function pointItem(task: PointTask): TaskItemView {
+  const autoKey = task.status !== 3 &&
+    pointTaskCanRun(task.taskDefId, isElectronClient) &&
+    pointTaskKind(task.taskDefId) != null
+    ? pointTaskKey(task.taskDefId)
+    : null;
   return {
     key: task.taskDefId,
     name: task.taskDefName,
@@ -99,11 +150,19 @@ function pointItem(task: PointTask): TaskItemView {
     progress: pointProgressText(task),
     percent: pointProgressPercent(task),
     progressHidden: task.isDisplayProgress === false,
-    status: pointTaskStatus(task),
+    status: pointTaskIsComplete(task)
+      ? { label: "已完成", color: "success" }
+      : pointTaskStatus(task),
+    autoKey,
+    actionable: autoKey != null && pointTaskNeedsAction(task),
   };
 }
 
 function tokenItem(task: TokenTask): TaskItemView {
+  const kind = tokenTaskKind(task.taskDefId);
+  const autoKey = task.status !== 3 && isElectronClient && kind != null
+    ? tokenTaskKey(task.taskDefId)
+    : null;
   return {
     key: task.taskDefId,
     name: task.taskDefName,
@@ -112,7 +171,11 @@ function tokenItem(task: TokenTask): TaskItemView {
     progress: tokenTaskProgressText(task),
     percent: tokenTaskProgressPercent(task),
     progressHidden: task.isDisplayProgress === false,
-    status: tokenTaskStatus(task),
+    status: tokenTaskIsComplete(task) && kind != null
+      ? { label: "已完成", color: "success" }
+      : tokenTaskStatus(task),
+    autoKey,
+    actionable: autoKey != null && tokenTaskNeedsAction(task),
   };
 }
 
@@ -122,7 +185,10 @@ function openPointCenter() {
 
 const pointCenterAvailable = () => hasOfficialDialog();
 
-export const PointsPanel: FC<{ state: TasksDashboardState }> = ({ state }) => {
+export const PointsPanel: FC<{
+  state: TasksDashboardState;
+  automation: TaskAutomationControls;
+}> = ({ state, automation }) => {
   const done = todayDone(state.points.tasks);
   return (
     <div className="tasks-panel">
@@ -173,12 +239,17 @@ export const PointsPanel: FC<{ state: TasksDashboardState }> = ({ state }) => {
         items={state.points.tasks.map(pointItem)}
         loading={state.pointsLoading}
         empty="暂无积分任务"
+        automation={automation}
+        onRun={(taskDefId) => void automation.runPointTask(taskDefId)}
       />
     </div>
   );
 };
 
-export const TokenPanel: FC<{ state: TasksDashboardState }> = ({ state }) => {
+export const TokenPanel: FC<{
+  state: TasksDashboardState;
+  automation: TaskAutomationControls;
+}> = ({ state, automation }) => {
   const loaded = state.token.updatedDate > 0;
   const usageAvailable = state.token.usageAvailable !== false;
   const ratioPercent = Math.round(tokenUsageRatio(state.token.token) * 100);
@@ -232,6 +303,8 @@ export const TokenPanel: FC<{ state: TasksDashboardState }> = ({ state }) => {
             items={state.token.tasks.map(tokenItem)}
             loading={state.tokenLoading}
             empty="暂无 Token 任务"
+            automation={automation}
+            onRun={(taskDefId) => void automation.runTokenTask(taskDefId)}
           />
         </>
       )}

@@ -8,21 +8,21 @@ import {
   SettingOutlined,
   SyncOutlined,
 } from "@ant-design/icons";
-import { useInterval, useRequest } from "ahooks";
+import { useRequest } from "ahooks";
 import { unsafeWindow } from "$";
 import DesktopListItem from "../../components/DesktopListItem";
 import { PointsPanel, TokenPanel } from "../../components/TasksPanels";
 import SettingsPanel from "../../components/SettingsPanel";
 import useSettings from "../../hooks/useSettings";
 import useTasksDashboard from "../../hooks/useTasksDashboard";
+import useTaskAutomation from "../../hooks/useTaskAutomation";
 import useVersionUpdate from "../../hooks/useVersionUpdate";
 import useKeepaliveCountdown from "../../hooks/useKeepaliveCountdown";
-import { canKeepalive, doMission4, runKeepalive } from "../../utils";
-import { appVersion, isElectronClient } from "../../utils/env";
+import { canKeepalive, runKeepalive, wait } from "../../utils";
+import { isElectronClient } from "../../utils/env";
 import { clearCredentials } from "../../utils/credentials";
 import {
   cancelManualAssistantLogin,
-  ensureAssistantSession,
   invalidateAssistantSession,
 } from "../../utils/assistant";
 import { createRunId, logger, type TriggerSource } from "../../utils/logger";
@@ -31,6 +31,8 @@ import type { IDesktopListItem } from "../../types/ctyun";
 import "./index.less";
 
 type WorkbenchTabKey = "desktop" | "points" | "token" | "settings";
+
+const BATCH_WAIT_LIMIT_MS = 60 * 60_000;
 
 const DesktopPanel: FC<{
   desktops?: IDesktopListItem[];
@@ -58,26 +60,26 @@ const DesktopPanel: FC<{
 
 const DesktopList: FC<{}> = ({}) => {
   const { message, notification, modal } = App.useApp();
-  const {
-    interval,
-    setInterval,
-    autoMission3,
-    setAutoMission3,
-    autoMission4,
-    setAutoMission4,
-  } = useSettings();
+  const { interval, setInterval } = useSettings();
   const tasks = useTasksDashboard();
   const version = useVersionUpdate();
   const [activeTab, setActiveTab] = useState<WorkbenchTabKey>("desktop");
-  const [enablingMission4, setEnablingMission4] = useState(false);
   const [runningIds, setRunningIds] = useState<Set<string>>(() => new Set());
   const [scheduledRunning, setScheduledRunning] = useState(false);
   const [scheduleCycle, setScheduleCycle] = useState(0);
   const announcedSchedule = useRef("");
   const previousList = useRef<string | undefined>(undefined);
   const previousListError = useRef<string | undefined>(undefined);
+  const mounted = useRef(true);
 
-  const { loading, data, refresh: refreshDesktop } = useRequest(
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const { loading, data, refresh: refreshDesktop, refreshAsync: refreshDesktopAsync } = useRequest(
     () =>
       (unsafeWindow || window).__APP__.desktop.getDesktopPageList({
         getCnt: 20,
@@ -117,13 +119,20 @@ const DesktopList: FC<{}> = ({}) => {
     },
   );
 
+  const automation = useTaskAutomation({
+    desktops: data,
+    keepaliveIntervalMs: interval * 60_000,
+    refreshPoints: tasks.refreshPoints,
+    refreshToken: tasks.refreshToken,
+  });
+
   const runDesktop = async (desktop: IDesktopListItem, options: KeepaliveOptions) => {
     if (runKeepalive.blockedReason(desktop.id)) {
       const result = await runKeepalive(desktop, options);
       if (options.source === "manual") message.info(`【${desktop.objName}】${result.reason}`);
       return result;
     }
-    const holdMs = options.holdMs ?? (autoMission3 && new Date().getHours() === 3 ? 3_600_000 : 8000);
+    const holdMs = options.holdMs ?? 8000;
     setRunningIds((ids) => new Set(ids).add(desktop.id));
     try {
       const result = await runKeepalive(desktop, { ...options, holdMs });
@@ -150,19 +159,51 @@ const DesktopList: FC<{}> = ({}) => {
   };
 
   const runBatch = async (source: TriggerSource, holdMs?: number) => {
+    if (!mounted.current) return;
+    if (automation.isKeepaliveBusy()) {
+      logger.info("scheduler", "batch.waiting", "自动续命任务执行中，等待结束后补跑本轮保活", {
+        source,
+      });
+      const waitStarted = Date.now();
+      while (
+        automation.isKeepaliveBusy() &&
+        mounted.current &&
+        Date.now() - waitStarted < BATCH_WAIT_LIMIT_MS
+      ) {
+        await wait(1_000);
+      }
+      if (!mounted.current) return;
+      if (automation.isKeepaliveBusy()) {
+        logger.warn("scheduler", "batch.wait_timeout", "等待自动续命任务超时，本轮保活交由下一轮处理", {
+          source,
+          waitedMs: Date.now() - waitStarted,
+        });
+        return;
+      }
+      logger.info("scheduler", "batch.resumed", "自动续命任务已结束，补跑本轮保活", {
+        source,
+      });
+    }
+    let desktops = data ?? [];
+    try {
+      desktops = (await refreshDesktopAsync()) ?? desktops;
+    } catch (error) {
+      logger.warn("scheduler", "batch.refresh_failed", "补跑前刷新桌面列表失败，使用最近一次数据", { error });
+    }
+    if (!mounted.current) return;
     const batchId = createRunId("batch");
     const startedAt = Date.now();
-    const targets = (data ?? []).filter((desktop) => canKeepalive(desktop) && !runKeepalive.blockedReason(desktop.id));
-    const skipped = (data ?? []).filter((desktop) => !targets.includes(desktop)).map((desktop) => ({
+    const targets = desktops.filter((desktop) => canKeepalive(desktop) && !runKeepalive.blockedReason(desktop.id));
+    const skipped = desktops.filter((desktop) => !targets.includes(desktop)).map((desktop) => ({
       desktopId: desktop.id, desktopName: desktop.objName,
       reason: runKeepalive.blockedReason(desktop.id) ?? `桌面状态：${desktop.useStatusText}`,
     }));
     const context = {
-      batchId, source, task: holdMs === 3_600_000 || autoMission3 && new Date().getHours() === 3 ? "mission3" : "keepalive",
+      batchId, source, task: "keepalive",
       targetCount: targets.length, skipped,
     };
     if (!targets.length) {
-      logger.info("scheduler", "batch.skipped", data ? "本轮保活已跳过，暂无可执行桌面" : "桌面列表尚未就绪，本轮保活已跳过", context);
+      logger.info("scheduler", "batch.skipped", desktops.length ? "本轮保活已跳过，暂无可执行桌面" : "桌面列表尚未就绪，本轮保活已跳过", context);
       return;
     }
     logger.info("scheduler", "batch.started", "开始批量保活", context);
@@ -191,45 +232,6 @@ const DesktopList: FC<{}> = ({}) => {
   };
 
   const { percent: countdownPercent, running: countdownRunning } = useKeepaliveCountdown(interval, onCountdownEnd);
-
-  const { loading: loadingMission3, run: runMission3 } = useRequest(
-    () => runBatch("manual", 60 * 60 * 1000),
-    { manual: true },
-  );
-  const { loading: loadingMission4, run: runMission4 } = useRequest(
-    (source: TriggerSource) => doMission4({ source }),
-    {
-      manual: true,
-      onError: () => message.error("AI任务未完成，详情见运行日志"),
-    },
-  );
-
-  useEffect(() => {
-    if (isElectronClient && autoMission4) void ensureAssistantSession().catch(() => {});
-  }, [autoMission4]);
-
-  useInterval(
-    () => {
-      if (new Date().getHours() === 3) {
-        runMission4("scheduled");
-      }
-    },
-    isElectronClient && autoMission4 ? 50 * 60 * 1000 : undefined,
-  );
-
-  const enableMission4 = async (value: boolean) => {
-    if (!value) { setAutoMission4(false); return; }
-    setEnablingMission4(true);
-    try {
-      await ensureAssistantSession();
-      setAutoMission4(true);
-      message.success("云智助手已登录，自动积分任务已启用");
-    } catch {
-      message.error("助手登录未完成，详情见运行日志");
-    } finally {
-      setEnablingMission4(false);
-    }
-  };
 
   useEffect(() => {
     const key = `${interval}:${scheduleCycle}`;
@@ -313,8 +315,6 @@ const DesktopList: FC<{}> = ({}) => {
     });
   };
 
-  const missionTasksAvailable = Number(appVersion.replaceAll(".", "")) >= 120;
-
   const tabItems: TabsProps["items"] = [
     {
       key: "desktop",
@@ -344,13 +344,13 @@ const DesktopList: FC<{}> = ({}) => {
       key: "points",
       label: <span className="workbench-tab-label">积分任务</span>,
       icon: <GiftOutlined />,
-      children: <PointsPanel state={tasks} />,
+      children: <PointsPanel state={tasks} automation={automation} />,
     },
     ...(isElectronClient ? [{
       key: "token",
       label: <span className="workbench-tab-label">云智助手 Token</span>,
       icon: <OpenAIOutlined />,
-      children: <TokenPanel state={tasks} />,
+      children: <TokenPanel state={tasks} automation={automation} />,
     }] : []),
     {
       key: "settings",
@@ -360,16 +360,6 @@ const DesktopList: FC<{}> = ({}) => {
         <SettingsPanel
           interval={interval}
           onIntervalChange={setInterval}
-          autoMission3={autoMission3}
-          onAutoMission3Change={setAutoMission3}
-          missionTasksAvailable={missionTasksAvailable}
-          autoMission4={autoMission4}
-          onAutoMission4Change={enableMission4}
-          enablingMission4={enablingMission4}
-          loadingMission3={loadingMission3}
-          loadingMission4={loadingMission4}
-          onRunMission3={runMission3}
-          onRunMission4={() => runMission4("manual")}
           version={version}
         />
       ),

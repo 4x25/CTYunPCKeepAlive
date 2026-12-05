@@ -86,7 +86,7 @@ agent-browser --session ctyun-client connect 9222
 
 - `src/utils/keepalive-task.ts` 持有完整生命周期：删除旧连接、创建/连接桌面、等待 SDK 确认、保持、清理。SDK 只有一个共享 clink 实例，**不同桌面必须串行**；同一桌面并发会被跳过。
 - 每个 SDK 请求 30 秒超时；超时后的迟到请求只能观察结算，不能恢复旧任务。不要绕过 `createKeepaliveRunner` 直接调用 `__APP__` 做保活。
-- 默认保持约 8 秒；“使用1小时”任务通过 `holdMs = 3600000` 复用同一流程。
+- 默认保持约 8 秒；自动积分任务由 `src/hooks/useTaskAutomation.ts` 按任务要求计算保持时长并复用同一流程，时长任务会轮询任务状态，完成提前时通过 `stopSignal` 终止连接。
 - 计时器和 `fetch` 通过 `src/utils/nativeFunctions.ts` 从隐藏 iframe 获取并绑定到当前 window；`hookWindow()` 会把被宿主篡改的计时器恢复为原生版本。改这部分时不要破坏 `this` 绑定，否则浏览器会抛 `Illegal invocation`，调度和请求都会失效。
 
 ### 日志

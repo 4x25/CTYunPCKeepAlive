@@ -1,6 +1,6 @@
 import { FC, useState } from "react";
-import { Alert, Button, Flex, InputNumber, Space, Switch, Tooltip } from "antd";
-import { BugTwoTone, QuestionCircleOutlined, SyncOutlined } from "@ant-design/icons";
+import { Alert, Button, Flex, InputNumber, Space } from "antd";
+import { BugTwoTone, SyncOutlined } from "@ant-design/icons";
 import useLog from "../../hooks/useLog";
 import { appVersion, isElectronClient, scriptVersion } from "../../utils/env";
 import { LOG_LIMIT } from "../../utils/logger";
@@ -12,32 +12,12 @@ import "./index.less";
 export interface SettingsPanelProps {
   interval: number;
   onIntervalChange: (value: number) => void;
-  autoMission3: boolean;
-  onAutoMission3Change: (value: boolean) => void;
-  missionTasksAvailable: boolean;
-  autoMission4: boolean;
-  onAutoMission4Change: (value: boolean) => void;
-  enablingMission4: boolean;
-  loadingMission3: boolean;
-  loadingMission4: boolean;
-  onRunMission3: () => void;
-  onRunMission4: () => void;
   version: VersionUpdateState;
 }
 
 const SettingsPanel: FC<SettingsPanelProps> = ({
   interval,
   onIntervalChange,
-  autoMission3,
-  onAutoMission3Change,
-  missionTasksAvailable,
-  autoMission4,
-  onAutoMission4Change,
-  enablingMission4,
-  loadingMission3,
-  loadingMission4,
-  onRunMission3,
-  onRunMission4,
   version,
 }) => {
   const [logVisible, setLogVisible] = useState(false);
@@ -71,43 +51,6 @@ const SettingsPanel: FC<SettingsPanelProps> = ({
           </Space.Compact>
         </Flex>
       </section>
-
-      {missionTasksAvailable && (
-        <section className="settings-section">
-          <Flex align="center" gap={4} className="settings-section__title">
-            自动积分任务（测试功能）
-            <Tooltip title="为避免影响白天使用云电脑功能，自动积分任务会在每天凌晨（3:00 ~ 4:00）期间执行">
-              <QuestionCircleOutlined className="settings-help" />
-            </Tooltip>
-          </Flex>
-          <Flex align="center" gap={8} wrap>
-            <span className="settings-label">使用1小时</span>
-            <Switch size="small" checked={autoMission3} onChange={onAutoMission3Change} />
-            {autoMission3 && (
-              <Button type="link" size="small" loading={loadingMission3} onClick={onRunMission3}>
-                立即执行
-              </Button>
-            )}
-          </Flex>
-          {isElectronClient && (
-            <Flex align="center" gap={8} wrap>
-              <span className="settings-label">与AI对话1次</span>
-              <Switch
-                aria-label="与AI对话1次"
-                size="small"
-                checked={autoMission4}
-                loading={enablingMission4}
-                onChange={onAutoMission4Change}
-              />
-              {autoMission4 && (
-                <Button type="link" size="small" loading={loadingMission4} onClick={onRunMission4}>
-                  立即执行
-                </Button>
-              )}
-            </Flex>
-          )}
-        </section>
-      )}
 
       <section className="settings-section">
         <div className="settings-section__title">版本更新</div>
