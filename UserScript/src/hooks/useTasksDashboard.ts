@@ -6,6 +6,7 @@ import { getCredentialStatus } from "../utils/credentials";
 import { isElectronClient } from "../utils/env";
 import { logger } from "../utils/logger";
 import { emptyTokenSnapshot } from "../utils/task-summary";
+import useAssistant from "./useAssistant";
 import type { PointsSnapshot, TokenSnapshot } from "../types/dashboard";
 
 const AUTO_REFRESH_MS = 10 * 60 * 1000;
@@ -23,8 +24,8 @@ export interface TasksDashboardState {
   tokenLoading: boolean;
   pointsError: string | null;
   tokenError: string | null;
-  refreshPoints: () => Promise<void>;
-  refreshToken: (options?: { silent?: boolean }) => Promise<void>;
+  refreshPoints: (options?: { quiet?: boolean }) => Promise<PointsSnapshot | null>;
+  refreshToken: (options?: { silent?: boolean; quiet?: boolean }) => Promise<TokenSnapshot | null>;
 }
 
 export default function useTasksDashboard(): TasksDashboardState {
@@ -34,44 +35,46 @@ export default function useTasksDashboard(): TasksDashboardState {
   const [tokenLoading, setTokenLoading] = useState(false);
   const [pointsError, setPointsError] = useState<string | null>(null);
   const [tokenError, setTokenError] = useState<string | null>(null);
-  const pointsFlight = useRef<Promise<void> | null>(null);
-  const tokenFlight = useRef<Promise<void> | null>(null);
+  const pointsFlight = useRef<Promise<PointsSnapshot | null> | null>(null);
+  const tokenFlight = useRef<Promise<TokenSnapshot | null> | null>(null);
   const lastPointsError = useRef<string | undefined>(undefined);
   const lastTokenError = useRef<string | undefined>(undefined);
 
-  const refreshPoints = useCallback(() => {
+  const refreshPoints = useCallback((options: { quiet?: boolean } = {}) => {
     if (pointsFlight.current) return pointsFlight.current;
-    setPointsLoading(true);
+    if (!options.quiet) setPointsLoading(true);
     const flight = fetchPointsSnapshot()
       .then((snapshot) => {
         setPoints(snapshot);
         setPointsError(null);
         lastPointsError.current = undefined;
+        return snapshot;
       })
-      .catch((error) => {
+      .catch((error): PointsSnapshot | null => {
         const message = messageOf(error, "积分数据获取失败");
         setPointsError(message);
         if (lastPointsError.current !== message) {
           lastPointsError.current = message;
           logger.error("mission", "points.dashboard.failed", "积分任务概览获取失败", { error, message });
         }
+        return null;
       })
       .finally(() => {
-        setPointsLoading(false);
+        if (!options.quiet) setPointsLoading(false);
         pointsFlight.current = null;
       });
     pointsFlight.current = flight;
     return flight;
   }, []);
 
-  const refreshToken = useCallback((options: { silent?: boolean } = {}) => {
-    if (!isElectronClient) return Promise.resolve();
+  const refreshToken = useCallback((options: { silent?: boolean; quiet?: boolean } = {}) => {
+    if (!isElectronClient) return Promise.resolve(null);
     if (tokenFlight.current) return tokenFlight.current;
-    if (options.silent && !getCredentialStatus().saved) {
+    if (options.silent && !getCredentialStatus().saved && useAssistant.getState().status !== "ready") {
       setTokenError(NOT_LOGGED_IN);
-      return Promise.resolve();
+      return Promise.resolve(null);
     }
-    setTokenLoading(true);
+    if (!options.quiet) setTokenLoading(true);
     const flight = fetchTokenSnapshot()
       .then((snapshot) => {
         setToken(snapshot);
@@ -85,17 +88,19 @@ export default function useTasksDashboard(): TasksDashboardState {
         } else {
           lastTokenError.current = undefined;
         }
+        return snapshot;
       })
-      .catch((error) => {
+      .catch((error): TokenSnapshot | null => {
         const message = messageOf(error, "Token 数据获取失败");
         setTokenError(message);
         if (lastTokenError.current !== message) {
           lastTokenError.current = message;
           logger.error("assistant", "token.dashboard.failed", "云智助手 Token 概览获取失败", { error, message });
         }
+        return null;
       })
       .finally(() => {
-        setTokenLoading(false);
+        if (!options.quiet) setTokenLoading(false);
         tokenFlight.current = null;
       });
     tokenFlight.current = flight;

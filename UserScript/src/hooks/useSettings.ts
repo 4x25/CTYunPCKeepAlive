@@ -8,10 +8,13 @@ localStorage.removeItem("CTYunPCKeepAlive_TICK_MAX");
 interface SettingsState {
   interval: number;
   setInterval: (interval: number) => void;
-  autoMission3: boolean;
-  setAutoMission3: (autoMission3: boolean) => void;
-  autoMission4: boolean;
-  setAutoMission4: (autoMission4: boolean) => void;
+  /** 默认未写入的任务视为开启自动完成，显式 false 才关闭。 */
+  autoTasks: Record<string, boolean>;
+  setAutoTask: (key: string, enabled: boolean) => void;
+}
+
+function isEnabled(autoTasks: Record<string, boolean>, key: string): boolean {
+  return autoTasks[key] !== false;
 }
 
 const useSettings = create<SettingsState>()(
@@ -26,22 +29,30 @@ const useSettings = create<SettingsState>()(
           previousMinutes: previous, intervalMinutes: interval,
         });
       },
-      autoMission3: false,
-      setAutoMission3: (autoMission3) => {
-        if (get().autoMission3 === autoMission3) return;
-        set({ autoMission3 });
-        logger.info("settings", "mission3.changed", `一小时积分任务已${autoMission3 ? "启用" : "关闭"}`);
-      },
-      autoMission4: false,
-      setAutoMission4: (autoMission4) => {
-        if (get().autoMission4 === autoMission4) return;
-        set({ autoMission4 });
-        logger.info("settings", "mission4.changed", `AI 积分任务已${autoMission4 ? "启用" : "关闭"}`);
+      autoTasks: {},
+      setAutoTask: (key, enabled) => {
+        if (isEnabled(get().autoTasks, key) === enabled) return;
+        set({ autoTasks: { ...get().autoTasks, [key]: enabled } });
+        logger.info("settings", "task.auto.changed", `任务自动完成已${enabled ? "开启" : "关闭"}`, {
+          task: key,
+        });
       },
     }),
     {
       name: "CTYunPCKeepAlive_SETTINGS",
       version: Number(scriptVersion.replaceAll(".", "")),
+      /* 旧版本的全局任务开关不再保留，避免陈旧设置继续影响任务。 */
+      partialize: (state) => ({ interval: state.interval, autoTasks: state.autoTasks }),
+      migrate: (persisted) => {
+        const previous = persisted as Partial<SettingsState> | undefined;
+        const autoTasks = previous?.autoTasks && typeof previous.autoTasks === "object"
+          ? previous.autoTasks
+          : {};
+        return {
+          interval: typeof previous?.interval === "number" ? previous.interval : 19,
+          autoTasks,
+        } as SettingsState;
+      },
     },
   ),
 );
