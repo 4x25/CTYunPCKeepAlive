@@ -6,15 +6,19 @@ export interface KeepaliveOptions {
   source: TriggerSource;
   holdMs?: number;
   batchId?: string;
+  /** 任务提前完成时中止保持；已发出的 SDK 请求仍按原流程清理。 */
+  stopSignal?: AbortSignal;
 }
 
 export interface KeepaliveResult {
-  status: "completed" | "unconfirmed" | "failed" | "skipped";
+  status: "completed" | "unconfirmed" | "failed" | "skipped" | "cancelled";
   runId: string;
   durationMs: number;
   reason?: string;
   error?: unknown;
 }
+
+export const KEEPALIVE_BUSY_REASON = "任务正在执行";
 
 interface Dependencies {
   getApp: () => Window["__APP__"];
@@ -33,13 +37,16 @@ export function canKeepalive(desktop: IDesktopListItem): boolean {
 export function createKeepaliveRunner({ getApp, createConfig, timers = globalThis }: Dependencies) {
   const flights = new Map<string, Promise<KeepaliveResult>>();
   const pendingRequests = new Map<string, { runId: string; stage: string }>();
-  const blockedReason = (id: string) => flights.has(id) ? "任务正在执行" :
+  const blockedReason = (id: string) => flights.has(id) ? KEEPALIVE_BUSY_REASON :
     pendingRequests.has(id) ? "上次超时请求尚未结束，等待其返回后重试" : undefined;
   // The SDK exposes a single clink instance: overlapping runs would stop each other.
   let connectionQueue: Promise<unknown> = Promise.resolve();
 
   async function execute(desktop: IDesktopListItem, options: KeepaliveOptions, runId: string, queuedAt: number): Promise<KeepaliveResult> {
     const holdMs = options.holdMs ?? 8000;
+    const stopSignal = options.stopSignal;
+    const cancelledReason = "任务已提前完成，续命已提前终止";
+    const abortError = new Error(cancelledReason);
     const startedAt = Date.now();
     const context = {
       runId,
@@ -47,7 +54,7 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
       desktopId: desktop.id,
       desktopName: desktop.objName,
       source: options.source,
-      task: holdMs >= 3_600_000 ? "mission3" : "keepalive",
+      task: holdMs > 8_000 ? "duration" : "keepalive",
       holdMs,
       queueWaitMs: startedAt - queuedAt,
     };
@@ -65,9 +72,13 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
     let expectedContext: string | undefined;
     let lastState: number | undefined;
     let stage = "获取 SDK";
+    let cancelled = false;
     let failure: { stage: string; error: unknown } | undefined;
     let cleanupSkipped: string | undefined;
     const cleanupErrors: { stage: string; error: unknown }[] = [];
+    const assertActive = () => {
+      if (stopSignal?.aborted) throw abortError;
+    };
     const phase = (next: string) => {
       stage = next;
       logger.debug("keepalive", "keepalive.phase", next, context);
@@ -107,6 +118,7 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
     });
 
     try {
+      assertActive();
       app = getApp();
       expectedContext = app.clink.context;
       if (expectedContext) throw new Error("SDK 连接正在被其他操作使用");
@@ -115,12 +127,15 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
       recordTouched = true;
       await request(stage, () => currentApp.desktop.deleteDesktopConnection(desktop.id));
       assertOwnership();
+      assertActive();
       phase("创建连接记录");
       await request(stage, () => currentApp.desktop.createDesktopConnection(desktop));
       assertOwnership();
+      assertActive();
       phase("获取连接信息");
       const result = await request(stage, () => currentApp.desktop.connectDesktop(desktop.id));
       assertOwnership();
+      assertActive();
       phase("生成连接配置");
       const config = createConfig(result.connectionInfo.desktopInfo);
       phase("停止前序连接");
@@ -130,58 +145,76 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
       } finally {
         expectedContext = app.clink.context;
       }
+      assertActive();
       phase("等待 SDK 确认连接");
       const client = app.clink;
       const requestedAt = Date.now();
-      await new Promise<void>((resolve, reject) => {
-        const startHold = () => {
-          stage = connectedAt === undefined ? "保持连接请求" : "保持已确认连接";
-          const holdStartedAt = Date.now();
-          if (timeoutTimer !== undefined) timers.clearTimeout(timeoutTimer);
-          const timeout = () => reject(new Error(`保活等待超时（计划 ${holdMs / 1000} 秒，宽限 30 秒）`));
-          holdTimer = timers.setTimeout(() => {
-            if (connectionContext !== undefined && client.context !== connectionContext) {
-              reject(new Error("连接已被其他操作替换"));
-            } else if (Date.now() - holdStartedAt > holdMs + 30_000) timeout();
-            else resolve();
-          }, holdMs);
-          timeoutTimer = timers.setTimeout(timeout, holdMs + 30_000);
-        };
-        const observable = typeof client.onClinkStateChange?.on === "function" &&
-          typeof client.onClinkStateChange?.off === "function";
-        if (observable) {
-          stateListener = (event) => {
-            if (connectionContext !== undefined && client.context !== connectionContext) return;
-            if (lastState === event.state) return;
-            lastState = event.state;
-            // Verified against the official SDK: 2=CONNECTED, 3=FIRSTIMAGE, 4=DISCONNECTED, 5=CONNECTFAILED.
-            if ((event.state === 2 || event.state === 3) && connectedAt === undefined) {
-              connectedAt = Date.now();
-              logger.info("keepalive", "connection.connected", "SDK 已确认云电脑连接", {
-                ...context, connectDurationMs: connectedAt - requestedAt,
-              });
-              startHold();
-            } else if (event.state === 4 || event.state === 5) {
-              disconnectedAt = Date.now();
-              reject(new Error(event.state === 5 ? "SDK 报告连接失败" : "保活期间连接提前断开"));
-            } else {
-              logger.debug("keepalive", "connection.state", "SDK 连接状态变化", { ...context, state: event.state });
-            }
+      let onAbort: (() => void) | undefined;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          onAbort = () => {
+            cancelled = true;
+            resolve();
           };
-          client.onClinkStateChange!.on(stateListener);
-          timeoutTimer = timers.setTimeout(() => reject(new Error("等待 SDK 确认连接超时（30 秒）")), 30_000);
-        }
-        try {
-          client.run(config);
-        } finally {
-          connectionContext = client.context;
-          expectedContext = client.context;
-        }
-        logger.debug("keepalive", "connection.submitted", "连接请求已提交", context);
-        if (!observable) startHold();
-      });
+          if (stopSignal?.aborted) {
+            onAbort();
+            return;
+          }
+          stopSignal?.addEventListener("abort", onAbort, { once: true });
+          const startHold = () => {
+            stage = connectedAt === undefined ? "保持连接请求" : "保持已确认连接";
+            const holdStartedAt = Date.now();
+            if (timeoutTimer !== undefined) timers.clearTimeout(timeoutTimer);
+            const timeout = () => reject(new Error(`保活等待超时（计划 ${holdMs / 1000} 秒，宽限 30 秒）`));
+            holdTimer = timers.setTimeout(() => {
+              if (connectionContext !== undefined && client.context !== connectionContext) {
+                reject(new Error("连接已被其他操作替换"));
+              } else if (Date.now() - holdStartedAt > holdMs + 30_000) timeout();
+              else resolve();
+            }, holdMs);
+            timeoutTimer = timers.setTimeout(timeout, holdMs + 30_000);
+          };
+          const observable = typeof client.onClinkStateChange?.on === "function" &&
+            typeof client.onClinkStateChange?.off === "function";
+          if (observable) {
+            stateListener = (event) => {
+              if (connectionContext !== undefined && client.context !== connectionContext) return;
+              if (lastState === event.state) return;
+              lastState = event.state;
+              // Verified against the official SDK: 2=CONNECTED, 3=FIRSTIMAGE, 4=DISCONNECTED, 5=CONNECTFAILED.
+              if ((event.state === 2 || event.state === 3) && connectedAt === undefined) {
+                connectedAt = Date.now();
+                logger.info("keepalive", "connection.connected", "SDK 已确认云电脑连接", {
+                  ...context, connectDurationMs: connectedAt - requestedAt,
+                });
+                startHold();
+              } else if (event.state === 4 || event.state === 5) {
+                disconnectedAt = Date.now();
+                reject(new Error(event.state === 5 ? "SDK 报告连接失败" : "保活期间连接提前断开"));
+              } else {
+                logger.debug("keepalive", "connection.state", "SDK 连接状态变化", { ...context, state: event.state });
+              }
+            };
+            client.onClinkStateChange!.on(stateListener);
+            timeoutTimer = timers.setTimeout(() => reject(new Error("等待 SDK 确认连接超时（30 秒）")), 30_000);
+          }
+          assertActive();
+          try {
+            client.run(config);
+          } finally {
+            connectionContext = client.context;
+            expectedContext = client.context;
+          }
+          logger.debug("keepalive", "connection.submitted", "连接请求已提交", context);
+          if (!observable) startHold();
+        });
+      } finally {
+        if (onAbort) stopSignal?.removeEventListener("abort", onAbort);
+      }
+      assertActive();
     } catch (error) {
-      failure = { stage, error };
+      if (error === abortError) cancelled = true;
+      else failure = { stage, error };
     } finally {
       if (holdTimer !== undefined) timers.clearTimeout(holdTimer);
       if (timeoutTimer !== undefined) timers.clearTimeout(timeoutTimer);
@@ -224,6 +257,10 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
       }
     }
 
+    if (cancelled && cleanupSkipped) {
+      failure = { stage: "清理连接", error: new Error(cleanupSkipped) };
+    }
+
     const durationMs = Date.now() - startedAt;
     const connectedDurationMs = connectedAt === undefined ? undefined : (disconnectedAt ?? Date.now()) - connectedAt;
     if (failure || cleanupErrors.length) {
@@ -233,6 +270,13 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
         ...(cleanupSkipped ? { cleanupSkipped } : {}),
       });
       return { status: "failed", runId, durationMs, error: detail.error };
+    }
+
+    if (cancelled) {
+      logger.info("keepalive", "keepalive.cancelled", cancelledReason, {
+        ...context, durationMs, connectedDurationMs, state: lastState,
+      });
+      return { status: "cancelled", runId, durationMs, reason: cancelledReason };
     }
 
     const confirmed = connectedAt !== undefined;
@@ -245,6 +289,13 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
   }
 
   function run(desktop: IDesktopListItem, options: KeepaliveOptions): Promise<KeepaliveResult> {
+    if (options.stopSignal?.aborted) {
+      const runId = createRunId("stop");
+      logger.info("keepalive", "keepalive.cancelled", "任务已提前完成，跳过续命", {
+        runId, desktopId: desktop.id, desktopName: desktop.objName, source: options.source,
+      });
+      return Promise.resolve({ status: "cancelled", runId, durationMs: 0, reason: "任务已提前完成" });
+    }
     const reason = blockedReason(desktop.id) ?? (!canKeepalive(desktop) ? "桌面状态不可执行" : undefined);
     if (reason) {
       const runId = createRunId("skip");

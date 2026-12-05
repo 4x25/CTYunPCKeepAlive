@@ -155,6 +155,58 @@ test("同一桌面重复触发被跳过，不同桌面串行持有共享 SDK", a
   assert.equal(run.isRunning("b"), false);
 });
 
+test("任务提前完成时中止保持并清理连接", async (t) => {
+  const { run, emit, calls, listeners } = fixture();
+  const controller = new AbortController();
+  const flight = run(desktop(), {
+    source: "scheduled",
+    holdMs: 8000,
+    stopSignal: controller.signal,
+  });
+  await flush();
+  emit(2);
+  controller.abort();
+  const result = await flight;
+  assert.equal(result.status, "cancelled");
+  assert.equal(calls.filter(([action]) => action === "stop").length, 2);
+  assert.equal(calls.filter(([action]) => action === "exit").length, 1);
+  assert.equal(calls.filter(([action]) => action === "delete").length, 2);
+  assert.equal(logStore.getState().logs.filter((entry) => entry.event === "keepalive.cancelled").length, 1);
+  assert.equal(listeners.size, 0);
+});
+
+test("开始前已经中止时直接返回 cancelled，不触碰 SDK", async () => {
+  const { run, calls } = fixture();
+  const controller = new AbortController();
+  controller.abort();
+  const result = await run(desktop(), {
+    source: "manual",
+    holdMs: 8000,
+    stopSignal: controller.signal,
+  });
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(calls, []);
+});
+
+test("中止期间的真实请求超时仍返回失败并保留清理状态", async (t) => {
+  const { run, app } = fixture();
+  app.desktop.connectDesktop = () => new Promise(() => {});
+  const controller = new AbortController();
+  const flight = run(desktop(), {
+    source: "manual",
+    holdMs: 8000,
+    stopSignal: controller.signal,
+  });
+  await flush();
+  controller.abort();
+  t.mock.timers.tick(30_000);
+  const result = await flight;
+  assert.equal(result.status, "failed");
+  assert.match(result.error.message, /超时/);
+  const failed = terminalLogs().find((entry) => entry.event === "keepalive.failed");
+  assert.match(failed.context.cleanupSkipped, /等待超时请求结束后|超时请求尚未结束/);
+});
+
 test("SDK 缺少状态事件时标记待确认，不声称保活成功", async (t) => {
   const { run } = fixture({ observable: false });
   const flight = run(desktop(), { source: "manual" });
