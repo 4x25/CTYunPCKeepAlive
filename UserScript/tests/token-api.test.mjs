@@ -39,7 +39,7 @@ registerHooks({
 });
 
 const { AssistantHttpError } = await import("../src/utils/assistant-response.ts");
-const { fetchTokenSnapshot } = await import("../src/utils/token-api.ts");
+const { fetchTokenSnapshot, fetchTokenTasks, receiveTokenTask } = await import("../src/utils/token-api.ts");
 
 const usageBody = {
   resultCode: 0,
@@ -164,4 +164,47 @@ test("两侧都失败时不返回伪快照", async () => {
     throw new Error("fixture both network");
   };
   await assert.rejects(fetchTokenSnapshot(), /fixture both network/);
+});
+
+test("只读取 Token 任务列表时也复用助手登录态", async () => {
+  reset("ok");
+  const tasks = await fetchTokenTasks();
+  assert.equal(tasks.length, 2);
+  assert.deepEqual(tasks.map((task) => task.taskDefId), [3001, 3002]);
+  assert.equal(globalThis.__ensureCalls, 1);
+});
+
+test("签到请求携带 taskDefId / progress 并校验嵌套成功标记", async () => {
+  reset("ok");
+  let received;
+  globalThis.__requestToken = async (_win, path, params) => {
+    assert.match(path, /receivePointsV2/);
+    received = params;
+    return { resultCode: 0, data: { code: 0, msg: "", data: true } };
+  };
+  await receiveTokenTask(3001, 6);
+  assert.deepEqual(received, { taskDefId: 3001, progress: 6 });
+
+  globalThis.__requestToken = async () => ({
+    resultCode: 0,
+    data: { code: 500, msg: "重复签到", data: false },
+  });
+  await assert.rejects(receiveTokenTask(3001, 6), /重复签到/);
+});
+
+test("签到接口的 401 只重登并重试一次", async () => {
+  reset("ok");
+  globalThis.__requestToken = async (_win, path) => {
+    assert.match(path, /receivePointsV2/);
+    state.calls += 1;
+    if (state.calls === 1) {
+      throw new AssistantHttpError("unauthorized", "fixture auth", 401, true);
+    }
+    return { resultCode: 0, data: { code: 0, msg: "", data: true } };
+  };
+  await receiveTokenTask(3001, 6);
+  assert.equal(globalThis.__ensureCalls, 2);
+  assert.equal(globalThis.__invalidateCalls, 1);
+  assert.equal(globalThis.__ensureOptions[1].forceReset, true);
+  assert.equal(state.calls, 2);
 });

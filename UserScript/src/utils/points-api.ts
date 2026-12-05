@@ -18,7 +18,7 @@ import {
   type RawPointRow,
   type RawPointTask,
 } from "./task-summary";
-import type { PointsSnapshot } from "../types/dashboard";
+import type { PointTask, PointsSnapshot } from "../types/dashboard";
 
 const POINTS_API = "https://desk.ctyun.cn/selforder/api/marketing/userPoints";
 const POINTS_TIMEOUT_MS = 15_000;
@@ -191,6 +191,20 @@ function parseList<T>(text: string, what: string): T[] {
   return Array.isArray(body.data) ? (body.data as T[]) : [];
 }
 
+function normalizePointTasks(rawTasks: RawPointTask[]): PointTask[] {
+  return rawTasks
+    .map(normalizePointTask)
+    .filter((task): task is NonNullable<typeof task> => task != null)
+    .sort((a, b) => a.taskDefId - b.taskDefId);
+}
+
+/** 只读取积分任务列表；任务执行前后的复查和轮询使用这个轻量接口。 */
+export async function fetchPointTasks(): Promise<PointTask[]> {
+  const auth = readAuthData();
+  const text = await requestPointsText(`${POINTS_API}/getTaskList`, buildCtyunHeaders(auth));
+  return normalizePointTasks(parseList<RawPointTask>(text, "任务列表"));
+}
+
 export async function fetchPointsSnapshot(): Promise<PointsSnapshot> {
   const auth = readAuthData();
   const [pointsText, tasksText] = await Promise.all([
@@ -199,10 +213,7 @@ export async function fetchPointsSnapshot(): Promise<PointsSnapshot> {
   ]);
   const rows = parseList<RawPointRow>(pointsText, "积分列表");
   const rawTasks = parseList<RawPointTask>(tasksText, "任务列表");
-  const tasks = rawTasks
-    .map(normalizePointTask)
-    .filter((task): task is NonNullable<typeof task> => task != null)
-    .sort((a, b) => a.taskDefId - b.taskDefId);
+  const tasks = normalizePointTasks(rawTasks);
   const snapshot: PointsSnapshot = {
     pointsList: aggregatePointRows(rows),
     tasks,

@@ -277,9 +277,9 @@ export interface TokenTaskProgress {
 
 export function tokenTaskProgress(task: TokenTask): TokenTaskProgress {
   if (task.taskDefId === TOKEN_DAILY_TASK_ID) {
-    if (task.status === 2) return { current: 1, total: 1, ratio: 1 };
     /* canReceive=true 表示今天还没签到；不能再用 currentProgress 判断，否则会把昨天当成今天 */
     if (task.canReceive) return { current: 0, total: 1, ratio: 0 };
+    if (task.status === 2) return { current: 1, total: 1, ratio: 1 };
     const days = task.totalProgress > 1 ? task.totalProgress : 7;
     const day = Math.max(1, Math.min(days, task.currentProgress || 1));
     const checked = task.receiveProgressMap[String(day)] === 1;
@@ -323,16 +323,17 @@ export function pointTaskStatus(task: PointTask): StatusBadge {
 
 export function tokenTaskStatus(task: TokenTask): StatusBadge {
   if (task.status === 3) return { label: "已失效", color: "warning" };
-  if (task.status === 2) return { label: "已完成", color: "success" };
-  if (task.status === 1) return { label: "待领取", color: "processing" };
-  if (task.canReceive) {
-    return { label: task.taskDefId === TOKEN_DAILY_TASK_ID ? "可签到" : "可领取", color: "processing" };
-  }
   if (task.taskDefId === TOKEN_DAILY_TASK_ID) {
-    return task.isSatisfiedCondition
-      ? { label: "已签到", color: "success" }
+    /* 每日签到以 canReceive 为准；领取后 status=2 但进度可能仍指向昨天。 */
+    if (task.canReceive) return { label: "可签到", color: "processing" };
+    if (task.status === 1) return { label: "待领取", color: "processing" };
+    return task.isSatisfiedCondition || task.status === 2
+      ? { label: "已完成", color: "success" }
       : { label: "未完成", color: "default" };
   }
+  if (task.status === 2) return { label: "已完成", color: "success" };
+  if (task.status === 1) return { label: "待领取", color: "processing" };
+  if (task.canReceive) return { label: "可领取", color: "processing" };
   return { label: "未达标", color: "warning" };
 }
 

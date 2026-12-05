@@ -260,6 +260,9 @@ export async function requestAssistantJson(
     if (json && typeof json === "object" && !Array.isArray(json)) {
       const body = json as Record<string, unknown>;
       const resultCode = Number(body.resultCode);
+      if (resultCode === 40401) {
+        throw new AssistantHttpError("unauthorized", "助手登录状态失效", 401, true);
+      }
       if (Number.isFinite(resultCode) && resultCode !== 0) {
         const message = upstreamMessage(body.resultMsg, "助手接口返回业务失败");
         throw new AssistantHttpError("business", message, response.status);

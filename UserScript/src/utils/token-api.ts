@@ -23,6 +23,14 @@ import type { TokenSnapshot, TokenSummary, TokenTask } from "../types/dashboard"
 const TOKEN_TASK_DISPLAY_TYPE = 5;
 const TOKEN_USAGE_PATH = "/ai/portal/v1/platform/cp/usage/summry";
 const TOKEN_TASKS_PATH = "/ai/portal/v1/cp/mgr/api/openApi/marketing/api/userPoints/getTaskList";
+const TOKEN_RECEIVE_PATH = "/ai/portal/v1/cp/mgr/api/openApi/marketing/api/userPoints/receivePointsV2";
+
+function assistantWindow(): Window {
+  const frame = document.getElementById(ASSISTANT_FRAME_ID) as HTMLIFrameElement | null;
+  const win = frame?.contentWindow;
+  if (!win || win.location.href === "about:blank") throw new Error("云智助手页面尚未就绪");
+  return win;
+}
 
 function bodyData(value: unknown, what: string): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -58,6 +66,19 @@ function isRetryableAuthError(error: unknown): error is AssistantHttpError {
     error.kind === "unauthorized" && error.retryableAuth;
 }
 
+/** 助手接口统一登录与 401 重登；只重试明确未被接收的鉴权失败。 */
+async function withAssistantRetry<T>(action: () => Promise<T>): Promise<T> {
+  await ensureAssistantSession({ reportFailure: false });
+  try {
+    return await action();
+  } catch (error) {
+    if (!isRetryableAuthError(error)) throw error;
+    invalidateAssistantSession();
+    await ensureAssistantSession({ refresh: true, forceReset: true, reportFailure: false });
+    return action();
+  }
+}
+
 function joinWarnings(...parts: (string | null)[]): string | null {
   const list = parts.filter((part): part is string => Boolean(part));
   return list.length ? list.join("；") : null;
@@ -70,9 +91,7 @@ interface TokenBodies {
 }
 
 async function readTokenBodies(): Promise<TokenBodies> {
-  const frame = document.getElementById(ASSISTANT_FRAME_ID) as HTMLIFrameElement | null;
-  const win = frame?.contentWindow;
-  if (!win || win.location.href === "about:blank") throw new Error("云智助手页面尚未就绪");
+  const win = assistantWindow();
 
   const results = await Promise.allSettled([
     requestAssistantJson(win, TOKEN_USAGE_PATH),
@@ -143,21 +162,49 @@ function parseTokenBodies(bodies: TokenBodies): ParsedTokenBodies {
   return { token, tasks, usageAvailable: usageParsed, warning };
 }
 
-export async function fetchTokenSnapshot(): Promise<TokenSnapshot> {
-  await ensureAssistantSession({ reportFailure: false });
+function normalizeTokenTasks(rawTasks: RawTokenTask[]): TokenTask[] {
+  return sortTokenTasks(
+    rawTasks
+      .map(normalizeTokenTask)
+      .filter((task): task is NonNullable<typeof task> => task != null),
+  );
+}
 
-  let bodies: TokenBodies;
-  try {
-    bodies = await readTokenBodies();
-  } catch (error) {
-    if (isRetryableAuthError(error)) {
-      invalidateAssistantSession();
-      await ensureAssistantSession({ refresh: true, forceReset: true, reportFailure: false });
-      bodies = await readTokenBodies();
-    } else {
-      throw error;
-    }
+/** 只读取 Token 任务列表；签到流程和执行前复查使用。 */
+export async function fetchTokenTasks(): Promise<TokenTask[]> {
+  const body = await withAssistantRetry(() =>
+    requestAssistantJson(assistantWindow(), TOKEN_TASKS_PATH, {
+      displayTypes: TOKEN_TASK_DISPLAY_TYPE,
+    }),
+  );
+  return normalizeTokenTasks(parseTasks(body));
+}
+
+function assertReceiveAccepted(value: unknown): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Token 签到响应格式异常");
   }
+  const outer = (value as { data?: unknown }).data;
+  if (!outer || typeof outer !== "object" || Array.isArray(outer)) {
+    throw new Error("Token 签到响应格式异常");
+  }
+  const body = outer as { code?: unknown; msg?: unknown; data?: unknown };
+  if (Number(body.code) !== 0 || body.data !== true) {
+    throw new Error(upstreamMessage(body.msg, "Token 签到请求被拒绝"));
+  }
+}
+
+/** 签到 / 领取连续奖励共用同一接口；仅明确鉴权失败时重登重试一次。 */
+export async function receiveTokenTask(taskDefId: number, progress: number): Promise<void> {
+  const body = await withAssistantRetry(() =>
+    requestAssistantJson(assistantWindow(), TOKEN_RECEIVE_PATH, { taskDefId, progress }),
+  );
+  assertReceiveAccepted(body);
+  logger.info("mission", "token.checkin.received", "Token 任务领取成功", { taskDefId });
+}
+
+export async function fetchTokenSnapshot(): Promise<TokenSnapshot> {
+  const bodies = await withAssistantRetry(readTokenBodies);
 
   const parsed = parseTokenBodies(bodies);
   const snapshot: TokenSnapshot = {

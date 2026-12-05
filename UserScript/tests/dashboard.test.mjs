@@ -137,7 +137,7 @@ test("Token 任务进度区分每日签到与连续 7 天", () => {
   });
   assert.equal(tokenRewardText(daily), "+20万 Token");
   assert.deepEqual(tokenTaskProgress(daily), { current: 1, total: 1, ratio: 1 });
-  assert.deepEqual(tokenTaskStatus(daily), { label: "已签到", color: "success" });
+  assert.deepEqual(tokenTaskStatus(daily), { label: "已完成", color: "success" });
 
   const pendingDaily = normalizeTokenTask({
     ...{
@@ -153,6 +153,10 @@ test("Token 任务进度区分每日签到与连续 7 天", () => {
   });
   assert.deepEqual(tokenTaskProgress(pendingDaily), { current: 0, total: 1, ratio: 0 });
   assert.deepEqual(tokenTaskStatus(pendingDaily), { label: "可签到", color: "processing" });
+
+  const pendingAgain = { ...pendingDaily, status: 2 };
+  assert.deepEqual(tokenTaskProgress(pendingAgain), { current: 0, total: 1, ratio: 0 });
+  assert.deepEqual(tokenTaskStatus(pendingAgain), { label: "可签到", color: "processing" });
 
   const weekly = normalizeTokenTask({
     taskDefId: 3002,

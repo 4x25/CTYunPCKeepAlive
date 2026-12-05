@@ -130,6 +130,16 @@ test("助手 JSON 接口的 HTTP 401、超时和非法 JSON 有明确分类", as
     (error) => error.kind === "unauthorized" && error.retryableAuth === true,
   );
 
+  const expired = fixture();
+  expired.win.fetch = async () => new Response(
+    JSON.stringify({ resultCode: 40401, resultMsg: "fixture expired" }),
+    { headers: { "content-type": "application/json" } },
+  );
+  await assert.rejects(
+    requestAssistantJson(expired.win, "/ai/portal/v1/platform/cp/usage/summry"),
+    (error) => error.kind === "unauthorized" && error.retryableAuth === true,
+  );
+
   const timeout = fixture();
   timeout.win.fetch = () => new Promise(() => {});
   await assert.rejects(
