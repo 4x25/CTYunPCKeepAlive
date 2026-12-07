@@ -4,7 +4,7 @@ import { registerHooks } from "node:module";
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith("/src/utils/assistant.ts")) {
+    if (/\/src\/utils\/assistant(?:-page)?\.ts$/.test(context.parentURL || "")) {
       const stubs = {
         "./env": "export const isElectronClient = true;",
         "./credentials": `export const getCredentialStatus = () => ({ saved: Boolean(globalThis.__assistantSessionTest.revision), revision: globalThis.__assistantSessionTest.revision });
@@ -20,6 +20,7 @@ registerHooks({
           };`,
         "./assistant-http": `import { AssistantHttpError } from ${JSON.stringify(new URL("../src/utils/assistant-response.ts", import.meta.url).href)};
           export const isAssistantHttpReady = () => true;
+          export const requestAssistantJson = async () => ({});
           export async function sendAssistantMessage() {
             const runtime = globalThis.__assistantSessionTest;
             runtime.sent.push(runtime.revision);

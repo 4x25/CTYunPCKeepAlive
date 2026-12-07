@@ -53,7 +53,7 @@ const tokenTask = (overrides = {}) => ({
   ...overrides,
 });
 
-test("任务目录按 ID 映射并区分浏览器可执行能力", () => {
+test("任务目录按 ID 映射，浏览器与客户端均可执行 AI 对话", () => {
   assert.equal(pointTaskKind(1002), "login");
   assert.equal(pointTaskKind(1003), "duration");
   assert.equal(pointTaskKind(1105), "duration");
@@ -63,11 +63,11 @@ test("任务目录按 ID 映射并区分浏览器可执行能力", () => {
   assert.equal(pointTaskKey(1002), "point:1002");
   assert.equal(tokenTaskKey(3001), "token:3001");
 
-  assert.equal(pointTaskCanRun(1002, false), true);
-  assert.equal(pointTaskCanRun(1003, false), true);
-  assert.equal(pointTaskCanRun(1004, false), false);
-  assert.equal(pointTaskCanRun(1004, true), true);
-  assert.equal(pointTaskCanRun(9999, true), false);
+  assert.equal(pointTaskCanRun(1002), true);
+  assert.equal(pointTaskCanRun(1003), true);
+  assert.equal(pointTaskCanRun(1004), true);
+  assert.equal(pointTaskCanRun(1102), true);
+  assert.equal(pointTaskCanRun(9999), false);
 });
 
 test("积分任务完成与可执行状态覆盖状态、时长达标和未知任务", () => {

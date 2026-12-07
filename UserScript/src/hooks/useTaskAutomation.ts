@@ -8,7 +8,6 @@ import {
 } from "../utils/nativeFunctions";
 import { canKeepalive, doMission4, runKeepalive } from "../utils";
 import { KEEPALIVE_BUSY_REASON } from "../utils/keepalive-task";
-import { isElectronClient } from "../utils/env";
 import { createRunId, logger, type TriggerSource } from "../utils/logger";
 import { fetchPointTasks } from "../utils/points-api";
 import { fetchTokenTasks, receiveTokenTask } from "../utils/token-api";
@@ -390,7 +389,7 @@ export default function useTaskAutomation({
       }
       taskName = task.taskDefName;
       if (!alive.current) return "failed";
-      if (!kind || !pointTaskCanRun(taskDefId, isElectronClient)) {
+      if (!kind || !pointTaskCanRun(taskDefId)) {
         logger.info("mission", "point.task.unsupported", "当前环境不代执行该任务", { taskDefId, source });
         return "skipped";
       }
@@ -491,7 +490,7 @@ export default function useTaskAutomation({
         }
         taskName = task.taskDefName;
         const kind = tokenTaskKind(taskDefId);
-        if (!kind || !isElectronClient) {
+        if (!kind) {
           logger.info("mission", "token.task.unsupported", "当前环境不代执行该 Token 任务", { taskDefId, source });
           return "skipped";
         }
@@ -589,7 +588,7 @@ export default function useTaskAutomation({
           return;
         }
         const candidates = points.tasks.filter((task) =>
-          pointTaskCanRun(task.taskDefId, isElectronClient) &&
+          pointTaskCanRun(task.taskDefId) &&
           pointTaskNeedsAction(task) &&
           autoTasksRef.current[pointTaskKey(task.taskDefId)] !== false
         );
@@ -597,23 +596,21 @@ export default function useTaskAutomation({
           const result = await runPointTaskRef.current(task.taskDefId, "scheduled");
           if (result === "failed" || result === "partial" || result === "deferred") allCompleted = false;
         }
-        if (isElectronClient) {
-          const token = await refreshTokenRef.current({ silent: true, quiet: true });
-          if (!token) {
-            logger.warn("scheduler", "task.auto.token_unavailable", "Token 任务状态获取失败，稍后重试");
-            return;
-          }
-          const daily = token.tasks.find((task) => task.taskDefId === TOKEN_DAILY_TASK_ID);
-          const weekly = token.tasks.find((task) => task.taskDefId === TOKEN_WEEKLY_TASK_ID);
-          const dailyEnabled = daily != null && tokenTaskNeedsAction(daily) &&
-            autoTasksRef.current[tokenTaskKey(TOKEN_DAILY_TASK_ID)] !== false;
-          const weeklyEnabled = weekly != null && tokenTaskNeedsAction(weekly) &&
-            autoTasksRef.current[tokenTaskKey(TOKEN_WEEKLY_TASK_ID)] !== false;
-          let tokenResult: TaskRunResult | null = null;
-          if (dailyEnabled) tokenResult = await runTokenTaskRef.current(TOKEN_DAILY_TASK_ID, "scheduled");
-          else if (weeklyEnabled) tokenResult = await runTokenTaskRef.current(TOKEN_WEEKLY_TASK_ID, "scheduled");
-          if (tokenResult === "failed" || tokenResult === "partial" || tokenResult === "deferred") allCompleted = false;
+        const token = await refreshTokenRef.current({ silent: true, quiet: true });
+        if (!token) {
+          logger.warn("scheduler", "task.auto.token_unavailable", "Token 任务状态获取失败，稍后重试");
+          return;
         }
+        const daily = token.tasks.find((task) => task.taskDefId === TOKEN_DAILY_TASK_ID);
+        const weekly = token.tasks.find((task) => task.taskDefId === TOKEN_WEEKLY_TASK_ID);
+        const dailyEnabled = daily != null && tokenTaskNeedsAction(daily) &&
+          autoTasksRef.current[tokenTaskKey(TOKEN_DAILY_TASK_ID)] !== false;
+        const weeklyEnabled = weekly != null && tokenTaskNeedsAction(weekly) &&
+          autoTasksRef.current[tokenTaskKey(TOKEN_WEEKLY_TASK_ID)] !== false;
+        let tokenResult: TaskRunResult | null = null;
+        if (dailyEnabled) tokenResult = await runTokenTaskRef.current(TOKEN_DAILY_TASK_ID, "scheduled");
+        else if (weeklyEnabled) tokenResult = await runTokenTaskRef.current(TOKEN_WEEKLY_TASK_ID, "scheduled");
+        if (tokenResult === "failed" || tokenResult === "partial" || tokenResult === "deferred") allCompleted = false;
         logger.info("scheduler", "task.auto.completed", allCompleted
           ? "自动任务检查结束"
           : "自动任务存在未完成项，等待下一轮检查", {

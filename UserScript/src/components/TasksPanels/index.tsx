@@ -31,7 +31,6 @@ import {
   tokenTaskKind,
   tokenTaskNeedsAction,
 } from "../../utils/task-automation";
-import { isElectronClient } from "../../utils/env";
 import type { TasksDashboardState } from "../../hooks/useTasksDashboard";
 import type { TaskAutomationControls } from "../../hooks/useTaskAutomation";
 import { hasOfficialDialog, openOfficialDialog } from "../../utils/ctyun-sdk";
@@ -138,7 +137,7 @@ const TaskList: FC<{
 
 function pointItem(task: PointTask): TaskItemView {
   const autoKey = task.status !== 3 &&
-    pointTaskCanRun(task.taskDefId, isElectronClient) &&
+    pointTaskCanRun(task.taskDefId) &&
     pointTaskKind(task.taskDefId) != null
     ? pointTaskKey(task.taskDefId)
     : null;
@@ -160,7 +159,7 @@ function pointItem(task: PointTask): TaskItemView {
 
 function tokenItem(task: TokenTask): TaskItemView {
   const kind = tokenTaskKind(task.taskDefId);
-  const autoKey = task.status !== 3 && isElectronClient && kind != null
+  const autoKey = task.status !== 3 && kind != null
     ? tokenTaskKey(task.taskDefId)
     : null;
   return {

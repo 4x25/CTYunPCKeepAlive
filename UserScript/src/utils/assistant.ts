@@ -4,18 +4,19 @@ import { createRunId, logger, normalizeLogValue, type LogContext, type LogValue,
 import { isElectronClient } from "./env";
 import { getCredentialStatus, getCurrentAccountId, loadCredentials } from "./credentials";
 import { setTimeout } from "./nativeFunctions";
-import { isAssistantHttpReady, sendAssistantMessage } from "./assistant-http";
-import { assertAssistantIdentity, readAssistantIdentity } from "./assistant-identity";
+import { assertAssistantIdentity } from "./assistant-identity";
 import { AssistantHttpError } from "./assistant-response";
+import { assistantFrameClient, disposeAssistantFrame } from "./assistant-bridge";
+import { styleAssistantLogin, type AssistantPageState } from "./assistant-page";
 import {
+  ASSISTANT_FRAME_ID,
   ASSISTANT_ORIGIN,
   ASSISTANT_URL,
   IAM_ORIGIN,
   assistantReturnUrl,
-  isAssistantDocument,
 } from "./assistant-auth";
 
-export const ASSISTANT_FRAME_ID = "CTYunPCKeepAlive-assistant";
+export { ASSISTANT_FRAME_ID } from "./assistant-auth";
 const SESSION_BINDING_KEY = "CTYunPCKeepAlive_ASSISTANT_SESSION";
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -36,7 +37,7 @@ interface LoginFlight {
   context: LogContext;
   reportFailure: boolean;
   revision?: string;
-  submittedDocument?: Document;
+  submittedPageId?: string;
   confirmedRevision?: string;
   uncontrolledLogin?: boolean;
   release?: () => void;
@@ -51,6 +52,10 @@ const guardedDocuments = new WeakSet<Document>();
 
 function getFrame() {
   return document.getElementById(ASSISTANT_FRAME_ID) as HTMLIFrameElement | null;
+}
+
+function client(frame: HTMLIFrameElement) {
+  return assistantFrameClient(frame, isElectronClient);
 }
 
 function guardInteractions(frame: HTMLIFrameElement, doc: Document) {
@@ -71,7 +76,7 @@ function lockInteractions(frame: HTMLIFrameElement) {
   interactionLocks.set(frame, (interactionLocks.get(frame) || 0) + 1);
   frame.inert = true;
   useAssistant.setState({ busy: true });
-  const doc = frame.contentDocument;
+  const doc = isElectronClient ? frame.contentDocument : null;
   if (doc) {
     (doc.activeElement as HTMLElement | null)?.blur?.();
     guardInteractions(frame, doc);
@@ -86,30 +91,17 @@ function lockInteractions(frame: HTMLIFrameElement) {
 }
 
 function context(frame: HTMLIFrameElement) {
-  const win = frame.contentWindow;
-  if (!win || win.location.href === "about:blank") return null;
-  const url = new URL(win.location.href);
-  if (!isAssistantDocument(url)) throw new AssistantError("助手跳转到了不匹配的登录地址");
-  const doc = win.document;
-  return doc.readyState === "loading" ? null : { win, doc, url };
+  return client(frame).call({ action: "state" });
 }
 
-function visible(element: Element): boolean {
-  const win = element.ownerDocument.defaultView!;
-  const style = win.getComputedStyle(element);
-  return style.display !== "none" && style.visibility !== "hidden" &&
-    element.getClientRects().length > 0;
+function isChat(ctx: AssistantPageState): boolean {
+  return ctx.chatReady;
 }
 
-function isChat(ctx: NonNullable<ReturnType<typeof context>>): boolean {
-  return ctx.url.origin === ASSISTANT_ORIGIN && ctx.url.hash.startsWith("#/aichat") &&
-    isAssistantHttpReady(ctx.win);
-}
-
-async function waitFor<T>(read: () => T | null | false, message: string, timeout = 45_000): Promise<T> {
+async function waitFor<T>(read: () => T | null | false | Promise<T | null | false>, message: string, timeout = 45_000): Promise<T> {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
-    const value = read();
+    const value = await read();
     if (value) return value;
     await delay(200);
   }
@@ -150,7 +142,7 @@ export function handleAssistantMessage(event: MessageEvent) {
   if (loginFlight?.manual) {
     if (loginFlight.cancelled || loginFlight.revision !== sessionIdentity()) return;
     loginFlight.manualConfirmed = true;
-  } else if (!loginFlight?.submittedDocument || loginFlight.submittedDocument !== frame.contentDocument) {
+  } else if (!loginFlight?.submittedPageId || loginFlight.submittedPageId !== client(frame).pageId) {
     localStorage.removeItem(SESSION_BINDING_KEY);
     if (loginFlight) loginFlight.uncontrolledLogin = true;
     useAssistant.setState({ status: "idle", message: "助手登录已变化，下次任务将重新核验账号" });
@@ -159,43 +151,34 @@ export function handleAssistantMessage(event: MessageEvent) {
     loginFlight.confirmedRevision = loginFlight.revision;
   }
   // 回跳地址携带一次性登录票据，只用于导航，不输出到日志。
-  frame.contentWindow!.location.replace(returnUrl);
+  client(frame).navigate(returnUrl);
   logger.debug("assistant", "assistant.sso.redirect", "统一登录成功，正在返回助手");
 }
 
-export function styleAssistantFrame() {
+export async function styleAssistantFrame() {
   const frame = getFrame();
   if (!frame) return;
   try {
-    const ctx = context(frame);
-    if (ctx) guardInteractions(frame, ctx.doc);
+    const ctx = await context(frame);
+    if (ctx && isElectronClient) {
+      guardInteractions(frame, frame.contentDocument!);
+      styleAssistantLogin(frame.contentWindow!);
+    }
     if (
-      ctx?.url.origin === ASSISTANT_ORIGIN && ctx.url.hash.startsWith("#/login") &&
+      ctx?.origin === ASSISTANT_ORIGIN && ctx.hash.startsWith("#/login") &&
       !loginFlight
     ) {
       localStorage.removeItem(SESSION_BINDING_KEY);
       useAssistant.setState({ status: "idle", message: "登录状态已失效，任务时将自动重登" });
     }
-    if (!ctx || ctx.url.origin !== IAM_ORIGIN || ctx.doc.getElementById("keepalive-login-style")) return;
-    const style = ctx.doc.createElement("style");
-    style.id = "keepalive-login-style";
-    style.textContent = `
-      .lo-form { position: fixed !important; inset: 0 !important; overflow: auto; }
-      .lgm-main-ct, .lgm-footer { flex-direction: column !important; }
-      .lgm-form { border-left: none !important; padding-left: 0 !important; }
-      .lgm-title3 { text-align: center !important; }
-      .lgm-protocol, .lgm-ssos { margin: 0 !important; position: static !important; }
-    `;
-    ctx.doc.head.appendChild(style);
   } catch {
     // 导航过程中 document 暂不可用，下一次 load 会重试。
   }
 }
 
-function requiresVerification(doc: Document) {
-  return Array.from(doc.querySelectorAll(
-    'input[autocomplete="one-time-code"], input[placeholder*="验证码"], .geetest_panel, .yidun_popup',
-  )).some(visible);
+export function releaseAssistantFrame() {
+  const frame = getFrame();
+  if (frame) disposeAssistantFrame(frame);
 }
 
 export function invalidateAssistantAccount() {
@@ -223,60 +206,44 @@ function assertCredentialRevision(revision: string) {
   }
 }
 
-async function submitAssistantLogin(frame: HTMLIFrameElement, doc: Document, revision: string) {
-  const url = new URL(doc.location.href);
-  if (url.origin !== IAM_ORIGIN || !url.pathname.startsWith("/cloudB/dy/iam/") ||
-    !url.hash.startsWith("#/universal/login")) throw new AssistantError("助手登录页面不匹配");
+async function submitAssistantLogin(frame: HTMLIFrameElement, pageId: string, revision: string) {
   const credentials = await loadCredentials();
   assertCredentialRevision(revision);
-  if (!credentials || credentials.revision !== revision || frame.contentDocument !== doc) {
+  if (!credentials || credentials.revision !== revision || client(frame).pageId !== pageId) {
     throw new AssistantError("登录凭据或助手页面已变化，请重新执行任务");
   }
-  const username = doc.querySelector<HTMLInputElement>('input[placeholder="手机号/邮箱/账号名"]');
-  const password = doc.querySelector<HTMLInputElement>('input[placeholder="密码"]');
-  const button = Array.from(doc.querySelectorAll<HTMLButtonElement>("button")).find(
-    (item) => item.textContent?.replace(/\s/g, "") === "安全登录",
-  );
-  if (!username || !password || !button || button.disabled) throw new AssistantError("助手登录表单尚未就绪");
-  const win = doc.defaultView!;
-  const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!;
-  for (const [input, value] of [[username, credentials.username], [password, credentials.password]] as const) {
-    setValue.call(input, value);
-    input.dispatchEvent(new win.Event("input", { bubbles: true }));
-    input.dispatchEvent(new win.Event("change", { bubbles: true }));
+  try {
+    await client(frame).call({ action: "submitLogin", credentials }, pageId);
+  } finally {
+    credentials.password = "";
   }
-  credentials.password = "";
-  await delay(200);
-  assertCredentialRevision(revision);
-  if (frame.contentDocument !== doc) throw new AssistantError("助手登录页面已变化，请重试");
-  button.click();
 }
 
-async function resetAssistantSession(frame: HTMLIFrameElement) {
-  let ctx = context(frame);
-  if (!ctx || ctx.url.origin !== ASSISTANT_ORIGIN) {
+async function resetAssistantSession(frame: HTMLIFrameElement, revision: string) {
+  let ctx = await context(frame);
+  assertCredentialRevision(revision);
+  if (!ctx || ctx.origin !== ASSISTANT_ORIGIN) {
     frame.src = ASSISTANT_URL;
-    ctx = await waitFor(() => {
-      const current = context(frame);
-      return current?.url.origin === ASSISTANT_ORIGIN ? current : null;
+    ctx = await waitFor(async () => {
+      assertCredentialRevision(revision);
+      const current = await context(frame);
+      return current?.origin === ASSISTANT_ORIGIN ? current : null;
     }, "助手账号切换超时");
   }
-  // 与助手官方退出登录流程一致，仅清理认证数据，保留模型及界面设置。
-  for (const key of ["skcache", "clientKey", "ssopk", "ylauon"]) ctx.win.localStorage.removeItem(key);
-  for (const name of ["YL-Token", "YL-Ssid"]) {
-    ctx.doc.cookie = `${name}=; Max-Age=0; Path=/; Domain=.ctyun.cn; Secure`;
-  }
-  ctx.win.sessionStorage.setItem("logoutTag", "true");
-  const previousDocument = ctx.doc;
-  ctx.win.location.replace(
+  assertCredentialRevision(revision);
+  await client(frame).call({ action: "clearSession" }, ctx.pageId);
+  assertCredentialRevision(revision);
+  const previousPageId = ctx.pageId;
+  client(frame).navigate(
     `${IAM_ORIGIN}/cloudB/dy/iam/api/auth/iam/cas/logout?service=${encodeURIComponent(
       `${ASSISTANT_ORIGIN}/chat/#/login`,
     )}`,
   );
-  await waitFor(() => {
-    const current = context(frame);
-    return current?.doc !== previousDocument && current?.url.origin === ASSISTANT_ORIGIN &&
-      current.url.hash.startsWith("#/login");
+  await waitFor(async () => {
+    assertCredentialRevision(revision);
+    const current = await context(frame);
+    return current?.pageId !== previousPageId && current?.origin === ASSISTANT_ORIGIN &&
+      current.hash.startsWith("#/login");
   }, "助手旧会话退出超时");
 }
 
@@ -286,12 +253,11 @@ async function loginAssistant(
   expectedRevision: string | undefined,
   onFrame: (frame: HTMLIFrameElement) => void,
 ) {
-  if (!isElectronClient) throw new AssistantError("请在 Electron 客户端中使用云智助手");
   useAssistant.setState({ active: true, status: "checking", message: "检查助手登录状态…" });
   logger.debug("assistant", "assistant.session.check", "检查登录状态，复用常驻页面", logContext);
   const frame = await waitFor(getFrame, "助手页面未创建", 10_000);
   onFrame(frame);
-  context(frame);
+  await context(frame);
   const revision = sessionIdentity();
   if (!revision) throw new AssistantError("请先登录天翼云电脑");
   if (expectedRevision && revision !== expectedRevision) throw new AssistantError("主站账号已变化，请重新执行任务");
@@ -300,19 +266,22 @@ async function loginAssistant(
   let manualRecovery = false;
   if (rebinding) {
     logger.info("assistant", "assistant.account.rebind", "主站凭据版本已变化，正在重新绑定助手账号", logContext);
-    await resetAssistantSession(frame);
+    await resetAssistantSession(frame, revision);
   }
   if (refresh && !rebinding) {
-    const previous = frame.contentDocument;
-    const current = context(frame);
-    if (current?.url.origin === ASSISTANT_ORIGIN && current.url.hash.startsWith("#/aichat")) {
-      current.win.location.reload();
-      await waitFor(() => frame.contentDocument !== previous, "刷新助手页面超时");
+    const current = await context(frame);
+    assertCredentialRevision(revision);
+    if (current?.origin === ASSISTANT_ORIGIN && current.hash.startsWith("#/aichat")) {
+      await client(frame).reload();
+      await waitFor(async () => {
+        const next = await context(frame);
+        return next && next.pageId !== current.pageId;
+      }, "刷新助手页面超时");
     }
   }
   const end = Date.now() + 45_000;
-  const clicked = new WeakSet<Document>();
-  const submitted = new WeakSet<Document>();
+  const clicked = new Set<string>();
+  const submitted = new Set<string>();
   let performedLogin = false;
   while (Date.now() < end) {
     assertCredentialRevision(revision);
@@ -321,13 +290,14 @@ async function loginAssistant(
       manualRecovery = true;
       requireControlledLogin = true;
       loginFlight.uncontrolledLogin = false;
-      loginFlight.submittedDocument = undefined;
+      loginFlight.submittedPageId = undefined;
       loginFlight.confirmedRevision = undefined;
-      await resetAssistantSession(frame);
+      await resetAssistantSession(frame, revision);
     }
-    const ctx = context(frame);
+    const ctx = await context(frame);
+    assertCredentialRevision(revision);
     if (!ctx) { await delay(200); continue; }
-    if (requiresVerification(ctx.doc)) {
+    if (ctx.verificationRequired) {
       throw new ManualLoginRequiredError("云智助手需要验证码或二次验证，请手动完成登录");
     }
     if (isChat(ctx)) {
@@ -344,44 +314,34 @@ async function loginAssistant(
       );
       return;
     }
-    if (ctx.url.origin === ASSISTANT_ORIGIN) {
-      if (!ctx.url.hash.startsWith("#/login") && !ctx.url.hash.startsWith("#/aichat")) {
-        ctx.win.location.hash = "#/aichat";
-      }
-      const loginButton = Array.from(ctx.doc.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "立即登录" && visible(button),
-      );
-      if (loginButton && !clicked.has(ctx.doc)) {
-        clicked.add(ctx.doc);
-        loginButton.click();
+    if (ctx.origin === ASSISTANT_ORIGIN) {
+      if (!clicked.has(ctx.pageId) && await client(frame).call({ action: "startLogin" }, ctx.pageId)) {
+        clicked.add(ctx.pageId);
         logger.warn("assistant", "assistant.session.expired", "登录状态失效，已进入统一登录流程", logContext);
       }
-    } else if (ctx.url.origin === IAM_ORIGIN) {
-      styleAssistantFrame();
-      const username = ctx.doc.querySelector<HTMLInputElement>('input[placeholder="手机号/邮箱/账号名"]');
-      const password = ctx.doc.querySelector<HTMLInputElement>('input[placeholder="密码"]');
-      if (username && password && !submitted.has(ctx.doc)) {
+    } else if (ctx.origin === IAM_ORIGIN) {
+      if (isElectronClient) styleAssistantLogin(frame.contentWindow!);
+      if (ctx.loginFormReady && !submitted.has(ctx.pageId)) {
         if (!getCredentialStatus().saved) {
           throw new ManualLoginRequiredError("自动登录缺少账号密码，请手动完成云智助手登录");
         }
-        submitted.add(ctx.doc);
-        if (loginFlight) loginFlight.submittedDocument = ctx.doc;
+        submitted.add(ctx.pageId);
+        if (loginFlight) loginFlight.submittedPageId = ctx.pageId;
         useAssistant.setState({ status: "logging-in", message: "正在使用加密凭据自动登录…" });
-        await submitAssistantLogin(frame, ctx.doc, revision).catch((error) => {
+        await submitAssistantLogin(frame, ctx.pageId, revision).catch((error) => {
           throw new ManualLoginRequiredError("自动填表未完成，请手动登录云智助手", error);
         });
         performedLogin = true;
         logger.debug("assistant", "assistant.login.submitted", "已提交统一登录", logContext);
-      } else if (submitted.has(ctx.doc)) {
-        const error = ctx.doc.querySelector(".el-message--error, .el-form-item__error");
-        if (error && visible(error)) throw new ManualLoginRequiredError("自动登录未通过，请手动完成云智助手登录");
+      } else if (submitted.has(ctx.pageId) && ctx.loginError) {
+        throw new ManualLoginRequiredError("自动登录未通过，请手动完成云智助手登录");
       }
     }
     await delay(200);
   }
-  const finalContext = context(frame);
+  const finalContext = await context(frame);
   if (finalContext && (
-    finalContext.url.origin === IAM_ORIGIN || finalContext.url.hash.startsWith("#/login")
+    finalContext.origin === IAM_ORIGIN || finalContext.hash.startsWith("#/login")
   )) throw new ManualLoginRequiredError("自动登录超时，请手动完成云智助手登录");
   throw new AssistantError("助手页面初始化超时，请重试");
 }
@@ -391,15 +351,15 @@ async function waitForManualLogin(flight: LoginFlight, reason: ManualLoginRequir
   const revision = flight.revision;
   if (!frame || !revision) throw reason;
   assertCredentialRevision(revision);
-  context(frame);
+  const loginContext = await context(frame);
   flight.release?.();
   flight.release = undefined;
   await waitFor(() => {
     assertCredentialRevision(revision);
     return !interactionLocks.has(frame);
   }, "助手仍在处理上一项操作，请稍后重试", 125_000);
-  const loginDocument = frame.contentDocument;
-  const hadChallenge = Boolean(loginDocument && requiresVerification(loginDocument));
+  const loginPageId = loginContext?.pageId;
+  const hadChallenge = Boolean(loginContext?.verificationRequired);
   flight.manual = true;
   useAssistant.setState({
     active: true, open: true, busy: false, status: "manual",
@@ -413,13 +373,14 @@ async function waitForManualLogin(flight: LoginFlight, reason: ManualLoginRequir
     while (true) {
       if (flight.cancelled) throw new AssistantError("已取消手动登录");
       assertCredentialRevision(revision);
-      const ctx = context(frame);
-      if (ctx && isChat(ctx) && !requiresVerification(ctx.doc) && (
+      const ctx = await context(frame);
+      assertCredentialRevision(revision);
+      if (ctx && isChat(ctx) && !ctx.verificationRequired && (
         flight.manualConfirmed || flight.confirmedRevision === revision ||
-        ctx.doc !== loginDocument || hadChallenge
+        ctx.pageId !== loginPageId || hadChallenge
       )) {
         try {
-          assertAssistantIdentity(await readAssistantIdentity(ctx.win));
+          assertAssistantIdentity(await client(frame).call({ action: "identity" }, ctx.pageId));
         } catch (error) {
           if (identityRejected) { await delay(500); continue; }
           identityRejected = true;
@@ -428,7 +389,8 @@ async function waitForManualLogin(flight: LoginFlight, reason: ManualLoginRequir
           logger.warn("assistant", "assistant.login.identity_rejected", "人工登录的助手账号与主站不一致", {
             ...flight.context, reason: message,
           });
-          await resetAssistantSession(frame);
+          assertCredentialRevision(revision);
+          await resetAssistantSession(frame, revision);
           continue;
         }
         identityRejected = false;
@@ -514,8 +476,8 @@ export function ensureAssistantSession(options: {
   return flight.promise;
 }
 
-function taskContext(frame: HTMLIFrameElement) {
-  const ctx = context(frame);
+async function taskContext(frame: HTMLIFrameElement) {
+  const ctx = await context(frame);
   if (!ctx || !isChat(ctx)) throw new SessionExpiredError("任务期间登录状态失效");
   return ctx;
 }
@@ -532,11 +494,12 @@ async function sendQuestion(runId: string, revision: string) {
 
 async function sendQuestionLocked(frame: HTMLIFrameElement, runId: string, revision: string) {
   assertCredentialRevision(revision);
-  const ctx = taskContext(frame);
+  const ctx = await taskContext(frame);
+  assertCredentialRevision(revision);
   const question = `${dayjs().format("YYYY年MM月DD日")}新闻`;
   logger.debug("mission", "mission.ai.http.request", "在助手 iframe 中发起 HTTP 对话", { runId });
   try {
-    const result = await sendAssistantMessage(ctx.win, question);
+    const result = await client(frame).call({ action: "chat", question }, ctx.pageId);
     assertCredentialRevision(revision);
     return result;
   } catch (error) {
@@ -548,6 +511,22 @@ async function sendQuestionLocked(frame: HTMLIFrameElement, runId: string, revis
       throw new AssistantError(error.message, error);
     }
     throw new AssistantError("助手 HTTP 对话失败，结果未确认");
+  }
+}
+
+export async function requestAssistantFrameJson(path: string, params: Record<string, unknown> = {}) {
+  const revision = sessionIdentity();
+  if (!revision) throw new AssistantError("请先登录天翼云电脑");
+  assertCredentialRevision(revision);
+  const frame = getFrame();
+  if (!frame) throw new AssistantError("助手页面尚未创建");
+  const ctx = await context(frame);
+  if (!ctx) throw new AssistantError("助手页面尚未就绪");
+  assertCredentialRevision(revision);
+  try {
+    return await client(frame).call({ action: "json", path, params }, ctx.pageId);
+  } finally {
+    assertCredentialRevision(revision);
   }
 }
 

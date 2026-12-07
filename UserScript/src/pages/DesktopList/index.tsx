@@ -19,7 +19,6 @@ import useTaskAutomation from "../../hooks/useTaskAutomation";
 import useVersionUpdate from "../../hooks/useVersionUpdate";
 import useKeepaliveCountdown from "../../hooks/useKeepaliveCountdown";
 import { canKeepalive, runKeepalive, wait } from "../../utils";
-import { isElectronClient } from "../../utils/env";
 import { clearCredentials } from "../../utils/credentials";
 import {
   cancelManualAssistantLogin,
@@ -346,12 +345,12 @@ const DesktopList: FC<{}> = ({}) => {
       icon: <GiftOutlined />,
       children: <PointsPanel state={tasks} automation={automation} />,
     },
-    ...(isElectronClient ? [{
+    {
       key: "token",
       label: <span className="workbench-tab-label">云智助手 Token</span>,
       icon: <OpenAIOutlined />,
       children: <TokenPanel state={tasks} automation={automation} />,
-    }] : []),
+    },
     {
       key: "settings",
       label: <span className="workbench-tab-label">设置</span>,

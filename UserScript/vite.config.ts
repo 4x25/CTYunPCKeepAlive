@@ -12,7 +12,7 @@ export default defineConfig({
       userscript: {
         icon: "https://pc.ctyun.cn/static/common/favicon.ico",
         name: "天翼云电脑续命工具",
-        match: ["https://pc.ctyun.cn/"],
+        match: ["https://pc.ctyun.cn/", "https://eaichat.ctyun.cn/*", "https://desk.ctyun.cn/*"],
         "run-at": "document-body",
         grant: ["unsafeWindow", "GM_xmlhttpRequest"],
         connect: ["desk.ctyun.cn"],

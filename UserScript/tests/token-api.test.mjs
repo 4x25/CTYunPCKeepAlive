@@ -2,11 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { registerHooks } from "node:module";
 
-globalThis.document = {
-  getElementById: () => ({
-    contentWindow: { location: { href: "https://eaichat.ctyun.cn/chat/#/aichat" } },
-  }),
-};
 globalThis.__ensureCalls = 0;
 globalThis.__ensureOptions = [];
 globalThis.__invalidateCalls = 0;
@@ -15,13 +10,7 @@ registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "./assistant") {
       return {
-        url: "data:text/javascript,export const ASSISTANT_FRAME_ID = `fixture-frame`; export const ensureAssistantSession = async (options = {}) => { globalThis.__ensureCalls += 1; globalThis.__ensureOptions.push(options); }; export const invalidateAssistantSession = () => { globalThis.__invalidateCalls += 1; };",
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "./assistant-http") {
-      return {
-        url: "data:text/javascript,export function requestAssistantJson(win, path, params) { return globalThis.__requestToken(win, path, params); }",
+        url: "data:text/javascript,export const ensureAssistantSession = async (options = {}) => { globalThis.__ensureCalls += 1; globalThis.__ensureOptions.push(options); }; export const invalidateAssistantSession = () => { globalThis.__invalidateCalls += 1; }; export const requestAssistantFrameJson = (path, params) => globalThis.__requestToken(undefined, path, params);",
         shortCircuit: true,
       };
     }

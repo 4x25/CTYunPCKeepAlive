@@ -30,10 +30,9 @@ export function pointTaskKind(taskDefId: number): PointTaskKind | null {
   return null;
 }
 
-/** 当前环境是否能代执行该积分任务；AI 对话依赖 Electron 助手 iframe。 */
-export function pointTaskCanRun(taskDefId: number, isElectron: boolean): boolean {
-  const kind = pointTaskKind(taskDefId);
-  return kind != null && (kind !== "chat" || isElectron);
+/** 当前脚本支持代执行的积分任务。 */
+export function pointTaskCanRun(taskDefId: number): boolean {
+  return pointTaskKind(taskDefId) != null;
 }
 
 export function tokenTaskKind(taskDefId: number): TokenTaskKind | null {

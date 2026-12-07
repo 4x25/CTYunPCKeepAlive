@@ -3,7 +3,6 @@ import { useInterval } from "ahooks";
 import { fetchPointsSnapshot } from "../utils/points-api";
 import { fetchTokenSnapshot } from "../utils/token-api";
 import { getCredentialStatus } from "../utils/credentials";
-import { isElectronClient } from "../utils/env";
 import { logger } from "../utils/logger";
 import { emptyTokenSnapshot } from "../utils/task-summary";
 import useAssistant from "./useAssistant";
@@ -68,7 +67,6 @@ export default function useTasksDashboard(): TasksDashboardState {
   }, []);
 
   const refreshToken = useCallback((options: { silent?: boolean; quiet?: boolean } = {}) => {
-    if (!isElectronClient) return Promise.resolve(null);
     if (tokenFlight.current) return tokenFlight.current;
     if (options.silent && !getCredentialStatus().saved && useAssistant.getState().status !== "ready") {
       setTokenError(NOT_LOGGED_IN);
@@ -115,7 +113,7 @@ export default function useTasksDashboard(): TasksDashboardState {
   useInterval(() => {
     if (document.hidden) return;
     void refreshPoints();
-    if (isElectronClient) void refreshToken({ silent: true });
+    void refreshToken({ silent: true });
   }, AUTO_REFRESH_MS);
 
   return {

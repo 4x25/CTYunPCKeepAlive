@@ -71,14 +71,14 @@ agent-browser --session ctyun-client connect 9222
 ### 官方页面依赖
 
 - `UserScript` 依赖天翼云页面结构和官方 `main.*` bundle：`src/layouts/ExternalLayout/useCTYunSDK.ts` 优先通过 `src/utils/ctyun-sdk.ts` 复用官方页面的 webpack 运行时，定位 Inversify 容器并解析 `desktop` / `clink` / `auth` 单例写入 `window.__APP__`；运行时入口不可用时才回退到下载官方脚本、定点替换 mount 逻辑的旧方案。官方页面改版后，容器/服务探测规则和兜底替换字符串可能需要同步调整。
-- 云智助手功能依赖跨域 iframe document 访问，**仅在 Electron 内可用**；Electron 的 `webSecurity: false` 是该能力的前提，不要移除。
+- 云智助手使用双通道：浏览器由油猴在助手和统一登录 iframe 内安装 `postMessage` 接收端；Electron 由主站直接控制 `contentWindow`，依赖 `webSecurity: false`。两端共用 `src/utils/assistant-page.ts` 的页面操作和官方 HTTP 运行时。
 - 客户端识别：preload 注入 `window.CTYunPCKeepAliveAppVersion`，脚本再结合 UA 的 `Electron/` 判断 `isElectronClient`（`src/utils/env.ts`）。
 
 ### 凭据与云智助手
 
 - 凭据由 `UserScript/src/utils/credentials.ts` 管理：Web Crypto AES-GCM 加密，密文存 `pc.ctyun.cn` 的 localStorage（`CTYunPCKeepAlive_CREDENTIALS`），随机不可导出密钥存同源 IndexedDB（`CTYunPCKeepAlive`）。不要改回 Electron safeStorage/IPC 方案，也不要把明文写入磁盘或日志。
 - 主站密码登录成功后由 `src/utils/credential-capture.ts` 保存；必须等进入 `#/desktop-list` 且 `authData` 更新后才写。验证码登录不会保存凭据。
-- 助手使用常驻 iframe（id `CTYunPCKeepAlive-assistant`）。`src/utils/assistant.ts` 负责自动登录、会话绑定、失效重登、并发合并；`assistant-http.ts` / `assistant-response.ts` 负责在 iframe 内发 HTTP 对话并解析 SSE/JSON；`assistant-identity.ts` 负责人工登录后的账号一致性校验。
+- 助手使用常驻 iframe（id `CTYunPCKeepAlive-assistant`）。`src/utils/assistant.ts` 负责自动登录、会话绑定、失效重登、并发合并；`assistant-bridge.ts` 管理双通道、页面实例 ID 与消息回执，继续使用官方 `login-success` 回跳消息；`assistant-http.ts` / `assistant-response.ts` 负责在 iframe 内发 HTTP 对话并解析 SSE/JSON；`assistant-identity.ts` 负责人工登录后的账号一致性校验。
 - **助手页面只在需要人工介入时显示**（自动登录失败、验证码/二次验证、缺少凭据），人工登录成功后必须自动收起并继续原任务。不要恢复“查看助手”入口或常驻状态展示。
 - 助手 HTTP 对话必须收到有效回复和正常结束标记才算成功；HTTP 200 的业务失败、空回复、截断、异常断流、超时都要判失败。明确 401 且尚未生成时才能重登重试一次，结果未知时不能自动重发。
 

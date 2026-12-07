@@ -3,11 +3,11 @@
  * 通过常驻助手 iframe 的运行时完成登录态与签名。
  */
 import {
-  ASSISTANT_FRAME_ID,
   ensureAssistantSession,
   invalidateAssistantSession,
+  requestAssistantFrameJson,
 } from "./assistant";
-import { requestAssistantJson } from "./assistant-http";
+import { TOKEN_USAGE_PATH, TOKEN_TASKS_PATH, TOKEN_RECEIVE_PATH } from "./assistant-auth";
 import { AssistantHttpError } from "./assistant-response";
 import { logger } from "./logger";
 import { upstreamMessage } from "./errors";
@@ -21,16 +21,6 @@ import {
 import type { TokenSnapshot, TokenSummary, TokenTask } from "../types/dashboard";
 
 const TOKEN_TASK_DISPLAY_TYPE = 5;
-const TOKEN_USAGE_PATH = "/ai/portal/v1/platform/cp/usage/summry";
-const TOKEN_TASKS_PATH = "/ai/portal/v1/cp/mgr/api/openApi/marketing/api/userPoints/getTaskList";
-const TOKEN_RECEIVE_PATH = "/ai/portal/v1/cp/mgr/api/openApi/marketing/api/userPoints/receivePointsV2";
-
-function assistantWindow(): Window {
-  const frame = document.getElementById(ASSISTANT_FRAME_ID) as HTMLIFrameElement | null;
-  const win = frame?.contentWindow;
-  if (!win || win.location.href === "about:blank") throw new Error("云智助手页面尚未就绪");
-  return win;
-}
 
 function bodyData(value: unknown, what: string): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -91,11 +81,9 @@ interface TokenBodies {
 }
 
 async function readTokenBodies(): Promise<TokenBodies> {
-  const win = assistantWindow();
-
   const results = await Promise.allSettled([
-    requestAssistantJson(win, TOKEN_USAGE_PATH),
-    requestAssistantJson(win, TOKEN_TASKS_PATH, { displayTypes: TOKEN_TASK_DISPLAY_TYPE }),
+    requestAssistantFrameJson(TOKEN_USAGE_PATH),
+    requestAssistantFrameJson(TOKEN_TASKS_PATH, { displayTypes: TOKEN_TASK_DISPLAY_TYPE }),
   ]);
   const authError = results.find(
     (result): result is PromiseRejectedResult =>
@@ -173,7 +161,7 @@ function normalizeTokenTasks(rawTasks: RawTokenTask[]): TokenTask[] {
 /** 只读取 Token 任务列表；签到流程和执行前复查使用。 */
 export async function fetchTokenTasks(): Promise<TokenTask[]> {
   const body = await withAssistantRetry(() =>
-    requestAssistantJson(assistantWindow(), TOKEN_TASKS_PATH, {
+    requestAssistantFrameJson(TOKEN_TASKS_PATH, {
       displayTypes: TOKEN_TASK_DISPLAY_TYPE,
     }),
   );
@@ -197,7 +185,7 @@ function assertReceiveAccepted(value: unknown): void {
 /** 签到 / 领取连续奖励共用同一接口；仅明确鉴权失败时重登重试一次。 */
 export async function receiveTokenTask(taskDefId: number, progress: number): Promise<void> {
   const body = await withAssistantRetry(() =>
-    requestAssistantJson(assistantWindow(), TOKEN_RECEIVE_PATH, { taskDefId, progress }),
+    requestAssistantFrameJson(TOKEN_RECEIVE_PATH, { taskDefId, progress }),
   );
   assertReceiveAccepted(body);
   logger.info("mission", "token.checkin.received", "Token 任务领取成功", { taskDefId });
