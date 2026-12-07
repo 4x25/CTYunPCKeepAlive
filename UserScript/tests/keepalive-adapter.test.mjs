@@ -4,7 +4,9 @@ import { registerHooks } from "node:module";
 import { logStore } from "../src/utils/logger.ts";
 
 const asModule = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
-const windowModule = asModule("export const unsafeWindow = { innerWidth: 375, innerHeight: 850 };");
+const windowModule = asModule(`export const unsafeWindow = {
+  location: new URL("https://pc.ctyun.cn/"), innerWidth: 375, innerHeight: 850,
+};`);
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -25,6 +27,7 @@ registerHooks({
 const { unsafeWindow } = await import(windowModule);
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+const appendedFrames = [];
 const rawFunctions = Object.fromEntries(["setTimeout", "setInterval", "clearTimeout", "clearInterval"].map((name) => [
   name,
   function (...args) {
@@ -36,12 +39,13 @@ rawFunctions.fetch = function (...args) {
   if (this !== unsafeWindow) throw new TypeError("Illegal invocation");
   return Promise.resolve(args);
 };
+Object.assign(unsafeWindow, rawFunctions);
 Object.defineProperty(globalThis, "window", { configurable: true, value: unsafeWindow });
 Object.defineProperty(globalThis, "document", {
   configurable: true,
   value: {
     createElement: () => ({ style: {}, contentWindow: rawFunctions }),
-    body: { appendChild() {} },
+    body: { appendChild: (frame) => appendedFrames.push(frame) },
   },
 });
 after(() => {
@@ -76,6 +80,23 @@ test("原生函数导出绑定当前 window，独立调用、对象方法调用�
   assert.equal(intervals, 1);
   assert.equal(cancelled, false);
   assert.deepEqual(await fetch.call({}, "/fixture", { cache: "no-cache" }), ["/fixture", { cache: "no-cache" }]);
+});
+
+test("主站创建原生函数 iframe，助手页和统一登录页直接使用当前窗口", async (t) => {
+  assert.equal(appendedFrames.length, 1);
+  assert.equal(appendedFrames[0].style.display, "none");
+  const mainLocation = unsafeWindow.location;
+  t.after(() => { unsafeWindow.location = mainLocation; });
+
+  for (const url of [
+    "https://eaichat.ctyun.cn/chat/#/aichat",
+    "https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login",
+  ]) {
+    unsafeWindow.location = new URL(url);
+    const { fetch } = await import(`../src/utils/nativeFunctions.ts?${unsafeWindow.location.hostname}`);
+    assert.deepEqual(await fetch("/fixture"), ["/fixture"]);
+    assert.equal(appendedFrames.length, 1);
+  }
 });
 
 test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与清理", async (t) => {

@@ -136,13 +136,19 @@ test("成功保持但清理失败不会写成功日志，其他清理动作继�
 
 test("同一桌面重复触发被跳过，不同桌面串行持有共享 SDK", async (t) => {
   const { run, calls } = fixture();
+  const { runningDesktops } = run;
+  const snapshots = [];
+  const unsubscribe = runningDesktops.subscribe((ids) => snapshots.push(ids));
   const first = run(desktop("a"), { source: "manual" });
+  assert.deepEqual([...runningDesktops.getState()], ["a"]);
   assert.equal((await run(desktop("a"), { source: "scheduled" })).status, "skipped");
   const second = run(desktop("b"), { source: "scheduled" });
+  assert.deepEqual([...runningDesktops.getState()], ["a", "b"]);
   await flush();
   assert.deepEqual(calls.filter(([action]) => action === "run"), [["run", "a"]]);
   t.mock.timers.tick(8000);
   const a = await first;
+  assert.deepEqual([...runningDesktops.getState()], ["b"]);
   await flush();
   assert.deepEqual(calls.filter(([action]) => action === "run"), [["run", "a"], ["run", "b"]]);
   t.mock.timers.tick(8000);
@@ -153,6 +159,8 @@ test("同一桌面重复触发被跳过，不同桌面串行持有共享 SDK", a
   assert.equal(terminalLogs().length, 2);
   assert.equal(run.isRunning("a"), false);
   assert.equal(run.isRunning("b"), false);
+  assert.deepEqual(snapshots.map((ids) => [...ids]), [["a"], ["a", "b"], ["b"], []]);
+  unsubscribe();
 });
 
 test("任务提前完成时中止保持并清理连接", async (t) => {
@@ -168,6 +176,7 @@ test("任务提前完成时中止保持并清理连接", async (t) => {
   controller.abort();
   const result = await flight;
   assert.equal(result.status, "cancelled");
+  assert.equal(run.runningDesktops.getState().size, 0);
   assert.equal(calls.filter(([action]) => action === "stop").length, 2);
   assert.equal(calls.filter(([action]) => action === "exit").length, 1);
   assert.equal(calls.filter(([action]) => action === "delete").length, 2);
@@ -269,8 +278,10 @@ test("清理请求挂起有独立期限，队列恢复后仍隔离该桌面的�
   await flush();
   t.mock.timers.tick(8000);
   await flush();
+  assert.deepEqual([...run.runningDesktops.getState()], ["a", "b"]);
   t.mock.timers.tick(30_000);
   assert.equal((await first).status, "failed");
+  assert.deepEqual([...run.runningDesktops.getState()], ["b"]);
   await flush();
   assert.equal(terminalLogs()[0].context.stage, "删除连接记录");
   assert.deepEqual(calls.filter(([action]) => action === "run"), [["run", "a"], ["run", "b"]]);

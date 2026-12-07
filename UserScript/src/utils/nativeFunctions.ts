@@ -1,9 +1,14 @@
-const { fetch, setTimeout, setInterval, clearTimeout, clearInterval } = (() => {
-  const iframe = document.createElement("iframe");
-  iframe.style.display = "none";
-  document.body.appendChild(iframe);
+import { MAIN_ORIGIN } from "./assistant-auth";
 
-  const nativeWindow = iframe.contentWindow!;
+const { fetch, setTimeout, setInterval, clearTimeout, clearInterval } = (() => {
+  let nativeWindow: Window = window;
+  if (window.location.origin === MAIN_ORIGIN) {
+    const iframe = document.createElement("iframe");
+    iframe.style.display = "none";
+    document.body.appendChild(iframe);
+    nativeWindow = iframe.contentWindow!;
+  }
+
   const fetch = nativeWindow.fetch.bind(window);
   const setTimeout = nativeWindow.setTimeout.bind(window);
   const setInterval = nativeWindow.setInterval.bind(window);

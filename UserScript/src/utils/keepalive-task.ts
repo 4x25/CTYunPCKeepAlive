@@ -1,3 +1,4 @@
+import { createStore } from "zustand/vanilla";
 import type { IDesktopListItem, ICTYunConfig } from "../types/ctyun";
 import type { IDesktopInfo } from "./index";
 import { createRunId, logger, type TriggerSource } from "./logger.ts";
@@ -35,9 +36,10 @@ export function canKeepalive(desktop: IDesktopListItem): boolean {
 
 /** Owns the complete desktop operation, including preparation and cleanup. */
 export function createKeepaliveRunner({ getApp, createConfig, timers = globalThis }: Dependencies) {
-  const flights = new Map<string, Promise<KeepaliveResult>>();
+  const runningDesktops = createStore<ReadonlySet<string>>(() => new Set());
   const pendingRequests = new Map<string, { runId: string; stage: string }>();
-  const blockedReason = (id: string) => flights.has(id) ? KEEPALIVE_BUSY_REASON :
+  const isRunning = (id: string) => runningDesktops.getState().has(id);
+  const blockedReason = (id: string) => isRunning(id) ? KEEPALIVE_BUSY_REASON :
     pendingRequests.has(id) ? "上次超时请求尚未结束，等待其返回后重试" : undefined;
   // The SDK exposes a single clink instance: overlapping runs would stop each other.
   let connectionQueue: Promise<unknown> = Promise.resolve();
@@ -306,18 +308,32 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
     }
     const runId = createRunId("keepalive");
     const queuedAt = Date.now();
-    if (flights.size) {
+    if (runningDesktops.getState().size) {
       logger.info("keepalive", "keepalive.queued", "等待前一台桌面的保活流程结束", {
         runId, batchId: options.batchId, desktopId: desktop.id, desktopName: desktop.objName, source: options.source,
       });
     }
     // Reserve synchronously, before any SDK calls, so manual and scheduled triggers share one guard.
     const flight = connectionQueue.then(() => execute(desktop, options, runId, queuedAt))
-      .finally(() => { flights.delete(desktop.id); });
+      .finally(() => {
+        runningDesktops.setState((ids) => {
+          const next = new Set(ids);
+          next.delete(desktop.id);
+          return next;
+        }, true);
+      });
     connectionQueue = flight.catch(() => {});
-    flights.set(desktop.id, flight);
+    runningDesktops.setState((ids) => new Set(ids).add(desktop.id), true);
     return flight;
   }
 
-  return Object.assign(run, { isRunning: (id: string) => flights.has(id), blockedReason });
+  return Object.assign(run, {
+    isRunning,
+    blockedReason,
+    runningDesktops: {
+      getState: runningDesktops.getState,
+      getInitialState: runningDesktops.getInitialState,
+      subscribe: runningDesktops.subscribe,
+    },
+  });
 }

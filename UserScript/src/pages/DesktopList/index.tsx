@@ -9,6 +9,7 @@ import {
   SyncOutlined,
 } from "@ant-design/icons";
 import { useRequest } from "ahooks";
+import { useStore } from "zustand";
 import { unsafeWindow } from "$";
 import DesktopListItem from "../../components/DesktopListItem";
 import { PointsPanel, TokenPanel } from "../../components/TasksPanels";
@@ -36,7 +37,7 @@ const BATCH_WAIT_LIMIT_MS = 60 * 60_000;
 const DesktopPanel: FC<{
   desktops?: IDesktopListItem[];
   loading: boolean;
-  runningIds: Set<string>;
+  runningIds: ReadonlySet<string>;
   onRun: (desktop: IDesktopListItem) => void;
 }> = ({ desktops, loading, runningIds, onRun }) => (
   <Spin spinning={loading && !desktops?.length}>
@@ -63,7 +64,7 @@ const DesktopList: FC<{}> = ({}) => {
   const tasks = useTasksDashboard();
   const version = useVersionUpdate();
   const [activeTab, setActiveTab] = useState<WorkbenchTabKey>("desktop");
-  const [runningIds, setRunningIds] = useState<Set<string>>(() => new Set());
+  const runningIds = useStore(runKeepalive.runningDesktops);
   const [scheduledRunning, setScheduledRunning] = useState(false);
   const [scheduleCycle, setScheduleCycle] = useState(0);
   const announcedSchedule = useRef("");
@@ -131,30 +132,20 @@ const DesktopList: FC<{}> = ({}) => {
       if (options.source === "manual") message.info(`【${desktop.objName}】${result.reason}`);
       return result;
     }
-    const holdMs = options.holdMs ?? 8000;
-    setRunningIds((ids) => new Set(ids).add(desktop.id));
-    try {
-      const result = await runKeepalive(desktop, { ...options, holdMs });
-      if (result.status === "completed") {
-        message.success(`【${desktop.objName}】保活完成`);
-      } else if (result.status === "unconfirmed") {
-        message.warning(`【${desktop.objName}】流程已结束，连接结果待确认`);
-      } else if (result.status === "failed") {
-        notification.error({
-          title: `【${desktop.objName}】保活流程失败`,
-          description: `任务：${result.runId}\n详细原因及失败阶段见运行日志`,
-          duration: 0,
-          styles: { description: { whiteSpace: "pre-wrap" } },
-        });
-      }
-      return result;
-    } finally {
-      setRunningIds((ids) => {
-        const next = new Set(ids);
-        next.delete(desktop.id);
-        return next;
+    const result = await runKeepalive(desktop, options);
+    if (result.status === "completed") {
+      message.success(`【${desktop.objName}】保活完成`);
+    } else if (result.status === "unconfirmed") {
+      message.warning(`【${desktop.objName}】流程已结束，连接结果待确认`);
+    } else if (result.status === "failed") {
+      notification.error({
+        title: `【${desktop.objName}】保活流程失败`,
+        description: `任务：${result.runId}\n详细原因及失败阶段见运行日志`,
+        duration: 0,
+        styles: { description: { whiteSpace: "pre-wrap" } },
       });
     }
+    return result;
   };
 
   const runBatch = async (source: TriggerSource, holdMs?: number) => {
