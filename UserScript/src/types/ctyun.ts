@@ -13,6 +13,7 @@ export interface IDesktopListItem {
   useStatus: UseStatus;
   useStatusText: string;
   useStatusColor: string;
+  isExpired?: boolean;
 
   /** 是否需要唤醒 */
   needLineUp: boolean;

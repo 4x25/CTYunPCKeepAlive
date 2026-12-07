@@ -12,14 +12,16 @@ interface IDesktopListItemProps {
 }
 
 const DesktopListItem: FC<IDesktopListItemProps> = ({ data, loading, onRun }) => {
+  const isExpired = data.isExpired === true;
+
   return (
     <Fragment>
       <div className="desktop" data-id={data.id}>
         <Flex vertical>
           <Space className="desktop-name">
             <span>{data.objName}</span>
-            <Tag color={data.useStatusColor}>
-              {data.useStatus}-{data.useStatusText}
+            <Tag color={isExpired ? "error" : data.useStatusColor}>
+              {isExpired ? "已过期" : `${data.useStatus}-${data.useStatusText}`}
             </Tag>
           </Space>
           <div className="desktop-code">
