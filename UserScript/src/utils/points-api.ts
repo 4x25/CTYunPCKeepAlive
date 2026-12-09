@@ -2,7 +2,7 @@
  * 积分中心数据：与顶部「积分中心」按钮打开的 iframe（points.html）使用同一组
  * selforder 接口；请求头按 iframe 父页 getPublicParams 的口径重建。
  */
-import md5 from "js-md5";
+import { md5 } from "js-md5";
 import { GM_xmlhttpRequest } from "$";
 import { isElectronClient } from "./env";
 import { logger } from "./logger";

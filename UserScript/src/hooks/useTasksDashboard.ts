@@ -3,6 +3,7 @@ import { useInterval } from "ahooks";
 import { fetchPointsSnapshot } from "../utils/points-api";
 import { fetchTokenSnapshot } from "../utils/token-api";
 import { getCredentialStatus } from "../utils/credentials";
+import { ensureAssistantSession } from "../utils/assistant";
 import { logger } from "../utils/logger";
 import { emptyTokenSnapshot } from "../utils/task-summary";
 import useAssistant from "./useAssistant";
@@ -10,7 +11,7 @@ import type { PointsSnapshot, TokenSnapshot } from "../types/dashboard";
 
 const AUTO_REFRESH_MS = 10 * 60 * 1000;
 const EMPTY_POINTS: PointsSnapshot = { pointsList: [], tasks: [], updatedDate: 0 };
-const NOT_LOGGED_IN = "云智助手尚未登录，点「刷新」后可手动登录";
+const NOT_LOGGED_IN = "云智助手尚未登录";
 
 function messageOf(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
@@ -25,9 +26,11 @@ export interface TasksDashboardState {
   tokenError: string | null;
   refreshPoints: (options?: { quiet?: boolean }) => Promise<PointsSnapshot | null>;
   refreshToken: (options?: { silent?: boolean; quiet?: boolean }) => Promise<TokenSnapshot | null>;
+  loginAssistant: () => Promise<void>;
 }
 
 export default function useTasksDashboard(): TasksDashboardState {
+  const assistantStatus = useAssistant((state) => state.status);
   const [points, setPoints] = useState<PointsSnapshot>(EMPTY_POINTS);
   const [token, setToken] = useState<TokenSnapshot>(emptyTokenSnapshot);
   const [pointsLoading, setPointsLoading] = useState(false);
@@ -70,10 +73,11 @@ export default function useTasksDashboard(): TasksDashboardState {
     if (tokenFlight.current) return tokenFlight.current;
     if (options.silent && !getCredentialStatus().saved && useAssistant.getState().status !== "ready") {
       setTokenError(NOT_LOGGED_IN);
+      lastTokenError.current = NOT_LOGGED_IN;
       return Promise.resolve(null);
     }
     if (!options.quiet) setTokenLoading(true);
-    const flight = fetchTokenSnapshot()
+    const flight = fetchTokenSnapshot({ retryInitialization: !options.silent })
       .then((snapshot) => {
         setToken(snapshot);
         const warning = snapshot.warning ?? null;
@@ -105,6 +109,21 @@ export default function useTasksDashboard(): TasksDashboardState {
     return flight;
   }, []);
 
+  const loginAssistant = useCallback(async () => {
+    try {
+      await ensureAssistantSession({ manual: true, source: "manual" });
+      await refreshToken();
+    } catch (error) {
+      setTokenError(messageOf(error, "云智助手登录未完成"));
+    }
+  }, [refreshToken]);
+
+  useEffect(() => {
+    if (assistantStatus === "ready" && lastTokenError.current) {
+      void refreshToken();
+    }
+  }, [assistantStatus, refreshToken]);
+
   useEffect(() => {
     void refreshPoints();
     void refreshToken({ silent: true });
@@ -125,5 +144,6 @@ export default function useTasksDashboard(): TasksDashboardState {
     tokenError,
     refreshPoints,
     refreshToken,
+    loginAssistant,
   };
 }

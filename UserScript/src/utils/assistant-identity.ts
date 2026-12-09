@@ -1,7 +1,6 @@
+import { loadAssistantModule } from "./assistant-runtime";
+
 type AnyFunction = (...args: any[]) => any;
-type WebpackRuntime = ((id: string) => Record<string, unknown>) & {
-  m: Record<string, AnyFunction>;
-};
 
 export interface AssistantIdentity {
   tenantIds: string[];
@@ -12,16 +11,11 @@ export interface AssistantIdentity {
  * 仅调用助手官方已加载的只读接口，不接触凭据或聊天内容。
  */
 export async function readAssistantIdentity(win: Window): Promise<AssistantIdentity> {
-  const chunks = (win as unknown as Record<string, any>).webpackChunkecloud_ai_assistant_web;
-  if (!Array.isArray(chunks)) throw new Error("助手账号信息接口尚未加载");
-  let runtime: WebpackRuntime | undefined;
-  chunks.push([[`ctyun-keepalive-identity-${crypto.randomUUID()}`], {}, (value: WebpackRuntime) => { runtime = value; }]);
-  if (!runtime?.m) throw new Error("助手账号信息接口不兼容");
-  const id = Object.keys(runtime.m).find((key) =>
-    /\/ai\/portal\/v\d+\/user\/queryUserTenantInfo/.test(Function.prototype.toString.call(runtime!.m[key])),
+  const exports = await loadAssistantModule(win, (source) =>
+    /\/ai\/portal\/v\d+\/user\/queryUserTenantInfo/.test(source),
   );
-  if (!id) throw new Error("助手账号信息接口不兼容");
-  const loader = Object.values(runtime(id)).find(
+  if (!exports) throw new Error("助手账号信息接口尚未加载");
+  const loader = Object.values(exports).find(
     (value): value is AnyFunction => typeof value === "function" &&
       value.length === 0 && Function.prototype.toString.call(value).includes("queryUserTenantInfo"),
   );

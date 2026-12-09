@@ -3,7 +3,7 @@ import {
   assistantReturnUrl, isAssistantDocument,
 } from "./assistant-auth";
 import {
-  assistantPageId, executeAssistantPage, styleAssistantLogin,
+  assistantPageId, executeAssistantPage, prepareAssistantLogin, styleAssistantLogin,
   type AssistantPageRequest, type AssistantPageResults,
 } from "./assistant-page";
 import { AssistantHttpError, type AssistantHttpErrorKind } from "./assistant-response";
@@ -31,6 +31,7 @@ export function installAssistantReceiver(win: Window): () => void {
   if (!isAssistantDocument(new URL(win.location.href)) || win.parent === win || win.name !== ASSISTANT_FRAME_ID) {
     return () => {};
   }
+  if (prepareAssistantLogin(win)) return () => {};
   const pageId = assistantPageId(win.document);
   const requests = new Map<string, Promise<unknown>>();
   const onMessage = (event: MessageEvent) => {

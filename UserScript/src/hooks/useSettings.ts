@@ -8,13 +8,13 @@ localStorage.removeItem("CTYunPCKeepAlive_TICK_MAX");
 interface SettingsState {
   interval: number;
   setInterval: (interval: number) => void;
-  /** 默认未写入的任务视为开启自动完成，显式 false 才关闭。 */
+  /** 任务自动完成默认关闭，显式 true 才开启。 */
   autoTasks: Record<string, boolean>;
   setAutoTask: (key: string, enabled: boolean) => void;
 }
 
 function isEnabled(autoTasks: Record<string, boolean>, key: string): boolean {
-  return autoTasks[key] !== false;
+  return autoTasks[key] === true;
 }
 
 const useSettings = create<SettingsState>()(

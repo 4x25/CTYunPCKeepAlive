@@ -1,12 +1,10 @@
 import { abortable, AssistantHttpError, readAssistantResponse } from "./assistant-response";
 import { ASSISTANT_ORIGIN } from "./assistant-auth";
 import { upstreamMessage } from "./errors";
+import { loadAssistantModule } from "./assistant-runtime";
 
 const CHAT_PATH = "/ai/portal/v3/openai/chat/completions";
 type AnyFunction = (...args: any[]) => any;
-type WebpackRuntime = ((id: string) => Record<string, unknown>) & {
-  m: Record<string, AnyFunction>;
-};
 interface AssistantRuntime {
   authorization: () => string;
   sign: (input: {
@@ -25,26 +23,20 @@ function requireOne<T>(items: T[], message: string): T {
   return items[0];
 }
 
-function getRuntime(win: Window): AssistantRuntime {
+async function getRuntime(win: Window): Promise<AssistantRuntime | undefined> {
   if (win.location.origin !== ASSISTANT_ORIGIN) {
     throw new AssistantHttpError("configuration", "助手 HTTP 请求来源不匹配");
   }
-  const cached = runtimes.get(win.document);
+  const doc = win.document;
+  const cached = runtimes.get(doc);
   if (cached) return cached;
-  const chunks = (win as unknown as Record<string, any>).webpackChunkecloud_ai_assistant_web;
-  if (!Array.isArray(chunks)) throw new AssistantHttpError("configuration", "助手 HTTP SDK 尚未加载");
-  let runtime: WebpackRuntime | undefined;
-  // 获取当前 iframe 已加载的官方模块，按协议特征识别，避免绑定发布版本的模块编号。
-  chunks.push([[`ctyun-keepalive-http-${crypto.randomUUID()}`], {}, (value: WebpackRuntime) => { runtime = value; }]);
-  if (!runtime?.m) throw new AssistantHttpError("configuration", "助手 HTTP SDK 不兼容");
-  const load = (matches: (text: string) => boolean) => {
-    const id = requireOne(Object.keys(runtime!.m).filter((key) => matches(source(runtime!.m[key]))),
-      "无法识别助手 HTTP 协议模块");
-    return runtime!(id);
-  };
-  const auth = load((text) => text.includes("ylauon") && text.includes("YL-Authorization"));
-  const signing = load((text) => text.includes("Web-Signature") && text.includes("YL-Product-Id"));
-  const stores = load((text) => /ipcRendererData\s*:/.test(text) && /asideHistory\s*:/.test(text) && /userInfo\s*:/.test(text));
+  const auth = await loadAssistantModule(win, (text) => text.includes("ylauon") && text.includes("YL-Authorization"));
+  if (win.document !== doc) return;
+  if (!auth) return;
+  const signing = await loadAssistantModule(win, (text) => text.includes("Web-Signature") && text.includes("YL-Product-Id"));
+  const stores = await loadAssistantModule(win, (text) => /ipcRendererData\s*:/.test(text) && /asideHistory\s*:/.test(text) && /userInfo\s*:/.test(text));
+  if (win.document !== doc) return;
+  if (!signing || !stores) return;
   const findFunction = (exports: Record<string, unknown>, matches: (fn: AnyFunction) => boolean) =>
     requireOne([...new Set(Object.values(exports))].filter(
       (value): value is AnyFunction => typeof value === "function" && matches(value as AnyFunction),
@@ -52,23 +44,30 @@ function getRuntime(win: Window): AssistantRuntime {
   const result: AssistantRuntime = {
     authorization: findFunction(auth, (fn) => fn.length === 0 && source(fn).includes("ylauon") && source(fn).includes("Bearer")) as AssistantRuntime["authorization"],
     sign: findFunction(signing, (fn) => source(fn).includes("YL-Main-Version") && source(fn).includes("YL-Product-Id")) as AssistantRuntime["sign"],
-    url: findFunction(signing, (fn) => source(fn).includes("/ai/portal/wenc/v")) as AssistantRuntime["url"],
-    store: requireOne(Object.values(stores).filter((value): value is AssistantRuntime["store"] =>
+    url: findFunction(signing, (fn) => source(fn).includes("/ai/portal/v") &&
+      source(fn).includes("/ai/portal/wenc/v") && source(fn).includes(".replace(")) as AssistantRuntime["url"],
+    store: requireOne([...new Set(Object.values(stores))].filter((value): value is AssistantRuntime["store"] =>
       Boolean(value && typeof value === "object" && "state" in value && "getters" in value)),
     "助手 HTTP 会话状态不可用"),
   };
-  runtimes.set(win.document, result);
+  runtimes.set(doc, result);
   return result;
 }
 
-export function isAssistantHttpReady(win: Window): boolean {
-  try {
-    const runtime = getRuntime(win);
-    return typeof runtime.store.getters["industry/curIndustryModel"] === "string" &&
-      Boolean(runtime.authorization());
-  } catch {
-    return false;
-  }
+export async function isAssistantHttpReady(win: Window, options: { requireModel?: boolean } = {}): Promise<boolean> {
+  if (win.location.origin !== ASSISTANT_ORIGIN) return false;
+  const runtime = await getRuntime(win);
+  // 登录和 Token 查询不依赖聊天模型；发送对话时再检查云端模型是否可用。
+  if (!runtime?.authorization()) return false;
+  if (!options.requireModel) return true;
+  const model = runtime.store.getters["industry/curIndustryModel"];
+  return typeof model === "string" && Boolean(model) && !model.includes("__local__");
+}
+
+async function requireRuntime(win: Window): Promise<AssistantRuntime> {
+  const runtime = await getRuntime(win);
+  if (!runtime) throw new AssistantHttpError("configuration", "助手 HTTP SDK 尚未加载");
+  return runtime;
 }
 
 export async function sendAssistantMessage(
@@ -77,7 +76,7 @@ export async function sendAssistantMessage(
   options: { timeoutMs?: number } = {},
 ) {
   let runtime: AssistantRuntime;
-  try { runtime = getRuntime(win); }
+  try { runtime = await requireRuntime(win); }
   catch (error) {
     if (error instanceof AssistantHttpError) throw error;
     throw new AssistantHttpError("configuration", "助手 HTTP SDK 初始化失败");
@@ -161,7 +160,7 @@ export async function requestAssistantJson(
   }
   let runtime: AssistantRuntime;
   try {
-    runtime = getRuntime(win);
+    runtime = await requireRuntime(win);
   } catch (error) {
     if (error instanceof AssistantHttpError) throw error;
     throw new AssistantHttpError("configuration", "助手接口 SDK 初始化失败");

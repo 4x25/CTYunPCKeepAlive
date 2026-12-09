@@ -116,7 +116,7 @@ export default function useTaskAutomation({
   }, []);
 
   const isAutoEnabled = useCallback(
-    (key: string) => autoTasks[key] !== false,
+    (key: string) => autoTasks[key] === true,
     [autoTasks],
   );
 
@@ -577,6 +577,7 @@ export default function useTaskAutomation({
     const tick = async () => {
       if (autoRunning.current || !alive.current) return;
       if (desktopRef.current === undefined) return;
+      if (!Object.values(autoTasksRef.current).some((enabled) => enabled === true)) return;
       autoRunning.current = true;
       const startedAt = Date.now();
       let allCompleted = true;
@@ -590,7 +591,7 @@ export default function useTaskAutomation({
         const candidates = points.tasks.filter((task) =>
           pointTaskCanRun(task.taskDefId) &&
           pointTaskNeedsAction(task) &&
-          autoTasksRef.current[pointTaskKey(task.taskDefId)] !== false
+          autoTasksRef.current[pointTaskKey(task.taskDefId)] === true
         );
         for (const task of candidates) {
           const result = await runPointTaskRef.current(task.taskDefId, "scheduled");
@@ -604,9 +605,9 @@ export default function useTaskAutomation({
         const daily = token.tasks.find((task) => task.taskDefId === TOKEN_DAILY_TASK_ID);
         const weekly = token.tasks.find((task) => task.taskDefId === TOKEN_WEEKLY_TASK_ID);
         const dailyEnabled = daily != null && tokenTaskNeedsAction(daily) &&
-          autoTasksRef.current[tokenTaskKey(TOKEN_DAILY_TASK_ID)] !== false;
+          autoTasksRef.current[tokenTaskKey(TOKEN_DAILY_TASK_ID)] === true;
         const weeklyEnabled = weekly != null && tokenTaskNeedsAction(weekly) &&
-          autoTasksRef.current[tokenTaskKey(TOKEN_WEEKLY_TASK_ID)] !== false;
+          autoTasksRef.current[tokenTaskKey(TOKEN_WEEKLY_TASK_ID)] === true;
         let tokenResult: TaskRunResult | null = null;
         if (dailyEnabled) tokenResult = await runTokenTaskRef.current(TOKEN_DAILY_TASK_ID, "scheduled");
         else if (weeklyEnabled) tokenResult = await runTokenTaskRef.current(TOKEN_WEEKLY_TASK_ID, "scheduled");
@@ -628,7 +629,7 @@ export default function useTaskAutomation({
   }, [desktopReady]);
 
   const setAutoEnabled = useCallback((key: string, enabled: boolean) => {
-    const wasEnabled = autoTasksRef.current[key] !== false;
+    const wasEnabled = autoTasksRef.current[key] === true;
     setAutoTask(key, enabled);
     if (!enabled || wasEnabled || !alive.current) return;
     void Promise.resolve().then(() => {

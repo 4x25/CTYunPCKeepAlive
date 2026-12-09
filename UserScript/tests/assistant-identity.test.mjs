@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
-import {
+import { registerHooks } from "node:module";
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.includes("/UserScript/src/") && specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier)) {
+      return { url: new URL(`${specifier}.ts`, context.parentURL).href, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+const {
   assertAssistantIdentity, readAssistantIdentity,
-} from "../src/utils/assistant-identity.ts";
+} = await import("../src/utils/assistant-identity.ts");
 
 const originals = new Map(["localStorage"].map((name) => [name, globalThis[name]]));
 
@@ -17,7 +27,7 @@ function fixture(shape) {
   };
   const chunks = [];
   chunks.push = (chunk) => chunk[2](runtime);
-  return { document: {}, location: new URL("https://eaichat.ctyun.cn/chat/#/aichat"),
+  return { document: { querySelectorAll: () => [] }, location: new URL("https://eaichat.ctyun.cn/chat/#/aichat"),
     webpackChunkecloud_ai_assistant_web: chunks };
 }
 
@@ -45,7 +55,9 @@ test("租户不在助手账号列表中时拒绝；读取失败或格式异常�
   assert.throws(() => assertAssistantIdentity({ tenantIds: ["2027182"] }), /不一致/);
   localStorage.getItem = () => null;
   assert.throws(() => assertAssistantIdentity({ tenantIds: ["2027181"] }), /不一致/);
-  await assert.rejects(readAssistantIdentity({ document: {} }), /尚未加载/);
+  await assert.rejects(readAssistantIdentity({
+    document: { querySelectorAll: () => [] }, location: new URL("https://eaichat.ctyun.cn/chat/"),
+  }), /尚未加载/);
   const invalid = fixture({});
   await assert.rejects(readAssistantIdentity(invalid), /格式不兼容/);
 });

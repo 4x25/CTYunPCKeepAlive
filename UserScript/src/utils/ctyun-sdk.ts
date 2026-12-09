@@ -1,6 +1,5 @@
 import type { ICTYun, ICTYunAuth, ICTYunDesktop, ICTYunSDKApp } from "../types/ctyun";
 
-const CHUNK_GLOBAL = "webpackChunkclink_web";
 const INVS_MARKER = "@inversifyjs/core";
 const DEFAULT_RUNTIME_TIMEOUT_MS = 20_000;
 const DEFAULT_SERVICE_WAIT_MS = 5_000;

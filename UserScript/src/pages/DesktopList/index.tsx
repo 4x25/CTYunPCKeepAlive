@@ -2,6 +2,7 @@ import { FC, useEffect, useRef, useState } from "react";
 import { App, Button, Empty, Flex, Progress, Spin, Tabs, Tooltip } from "antd";
 import type { TabsProps } from "antd";
 import {
+  BugOutlined,
   GiftOutlined,
   LogoutOutlined,
   OpenAIOutlined,
@@ -14,6 +15,7 @@ import { unsafeWindow } from "$";
 import DesktopListItem from "../../components/DesktopListItem";
 import { PointsPanel, TokenPanel } from "../../components/TasksPanels";
 import SettingsPanel from "../../components/SettingsPanel";
+import useAssistant from "../../hooks/useAssistant";
 import useSettings from "../../hooks/useSettings";
 import useTasksDashboard from "../../hooks/useTasksDashboard";
 import useTaskAutomation from "../../hooks/useTaskAutomation";
@@ -76,6 +78,7 @@ const DesktopList: FC<{}> = ({}) => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      useAssistant.setState({ debugOpen: false });
     };
   }, []);
 
@@ -366,6 +369,15 @@ const DesktopList: FC<{}> = ({}) => {
         tabBarExtraContent={{
           right: (
             <Flex align="center" gap={2} className="workbench-actions">
+              <Tooltip title="调试云智助手">
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label="调试云智助手"
+                  icon={<BugOutlined />}
+                  onClick={() => useAssistant.setState({ active: true, debugOpen: true })}
+                />
+              </Tooltip>
               <Tooltip title={refreshTitle}>
                 <Button
                   type="text"

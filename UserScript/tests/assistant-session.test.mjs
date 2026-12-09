@@ -19,7 +19,7 @@ registerHooks({
             if (!tenantId || !identity.tenantIds.includes(String(tenantId))) throw new Error("fixture identity mismatch");
           };`,
         "./assistant-http": `import { AssistantHttpError } from ${JSON.stringify(new URL("../src/utils/assistant-response.ts", import.meta.url).href)};
-          export const isAssistantHttpReady = () => true;
+          export const isAssistantHttpReady = (win) => win.document.fixtureSessionReady;
           export const requestAssistantJson = async () => ({});
           export async function sendAssistantMessage() {
             const runtime = globalThis.__assistantSessionTest;
@@ -61,7 +61,7 @@ beforeEach((t) => {
   const waiting = [];
   let sequence = 0;
   runtime = {
-    revision: "account-a", accountId: "user-a", assistantTenantId: "tenant-a", decryptionError: false, sent: [], loginClicks: 0,
+    revision: "account-a", accountId: "user-a", assistantTenantId: "tenant-a", decryptionError: false, sent: [], loginClicks: 0, reloads: 0,
     observe() {
       const id = String(++sequence);
       let resolve;
@@ -82,6 +82,7 @@ beforeEach((t) => {
   const win = {
     Event, localStorage: globalThis.localStorage, sessionStorage: globalThis.localStorage,
     location: new URL("https://eaichat.ctyun.cn/chat/#/aichat"),
+    history: { state: null, replaceState(_state, _title, url) { win.location.href = url; } },
     getComputedStyle: () => ({ display: "block", visibility: "visible" }),
     HTMLInputElement: class {
       set value(value) { this.current = value; }
@@ -92,7 +93,7 @@ beforeEach((t) => {
   function makeDocument(login = false, iam = false) {
     const input = new win.HTMLInputElement();
     const doc = {
-      readyState: "complete", defaultView: win, location: win.location,
+      readyState: "complete", defaultView: win, location: win.location, fixtureSessionReady: !login && !iam,
       listeners: new Map(),
       addEventListener(name, handler) { this.listeners.set(name, handler); },
       getElementById: () => ({}),
@@ -117,7 +118,11 @@ beforeEach((t) => {
   runtime.makeDocument = makeDocument;
   runtime.win = win;
   Object.defineProperty(win, "document", { get: () => runtime.document });
-  win.location.reload = () => { runtime.document = makeDocument(); };
+  win.location.reload = () => {
+    runtime.reloads++;
+    const iam = win.location.origin === "https://desk.ctyun.cn";
+    runtime.document = makeDocument(!iam && win.location.hash.startsWith("#/login"), iam);
+  };
   win.location.replace = (url) => {
     win.location.href = url;
     runtime.document = makeDocument(url.includes("#/login"));
@@ -159,6 +164,15 @@ test("同账号并发任务共享结果，只发送一次", async () => {
   assert.equal(runtime.frame.inert, false);
   assert.equal(useAssistant.getState().open, false);
   assert.deepEqual(runtime.sent, ["account-a"]);
+});
+
+test("Electron 直接通道同样配置网页登录，一次重载后自动填表登录", async () => {
+  runtime.win.location.href = "https://desk.ctyun.cn/cloudB/dy/iam/#/login";
+  runtime.document = runtime.makeDocument(false, true);
+  await ensureAssistantSession();
+  assert.equal(runtime.reloads, 1);
+  assert.equal(useAssistant.getState().status, "ready");
+  assert.equal(useAssistant.getState().open, false);
 });
 
 for (const status of [200, 401]) {

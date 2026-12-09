@@ -1,5 +1,6 @@
 import {
   ASSISTANT_ORIGIN, IAM_ORIGIN, isAssistantDocument,
+  assistantWebLoginUrl, isAssistantLoginRoute,
   TOKEN_USAGE_PATH, TOKEN_TASKS_PATH, TOKEN_RECEIVE_PATH,
 } from "./assistant-auth";
 import { isAssistantHttpReady, requestAssistantJson, sendAssistantMessage } from "./assistant-http";
@@ -11,8 +12,11 @@ export interface AssistantPageState {
   pageId: string;
   origin: string;
   hash: string;
+  sessionReady: boolean;
   chatReady: boolean;
+  initializationError?: string;
   verificationRequired: boolean;
+  loginEntryReady: boolean;
   loginFormReady: boolean;
   loginError: boolean;
 }
@@ -31,7 +35,7 @@ export interface AssistantPageResults {
   state: AssistantPageState | null;
   reload: void;
   startLogin: boolean;
-  submitLogin: void;
+  submitLogin: "submitted" | "verification-required";
   clearSession: void;
   identity: AssistantIdentity;
   chat: AssistantChatResult;
@@ -39,6 +43,19 @@ export interface AssistantPageResults {
 }
 
 const pageIds = new WeakMap<Document, string>();
+const preparingLogin = new WeakSet<Document>();
+
+/** 重建一次登录文档，终止旧页面已开始的本机客户端探测，后续状态轮询保持只读。 */
+export function prepareAssistantLogin(win: Window): boolean {
+  if (preparingLogin.has(win.document)) return true;
+  const url = assistantWebLoginUrl(win.location.href);
+  if (!url) return false;
+  preparingLogin.add(win.document);
+  // hash 变化不会销毁旧页面；先同步更新地址，再 reload 才能清理旧 SDK 的连接和定时器。
+  win.history.replaceState(win.history.state, "", url);
+  win.location.reload();
+  return true;
+}
 
 export function assistantPageId(doc: Document): string {
   let id = pageIds.get(doc);
@@ -72,22 +89,54 @@ function loginForm(doc: Document) {
   return username && password && button && !button.disabled ? { username, password, button } : null;
 }
 
-export function readAssistantPage(win: Window): AssistantPageState | null {
+function loginEntry(doc: Document) {
+  return Array.from(doc.querySelectorAll("button")).find(
+    (item) => item.textContent?.trim() === "立即登录" && visible(item),
+  );
+}
+
+function requiresVerification(doc: Document, origin: string): boolean {
+  const controls = 'input[autocomplete="one-time-code"], input[placeholder*="验证码"], .geetest_panel, .yidun_popup' +
+    (origin === IAM_ORIGIN ? ", .fgt-capt-ct" : "");
+  if (Array.from(doc.querySelectorAll(controls)).some(visible)) return true;
+  // 官方提示可能先于图形验证码组件出现，且提示不一定使用 error 类型。
+  return Array.from(doc.querySelectorAll(
+    '.el-message, .el-notification, .el-form-item__error, [role="alert"]',
+  )).some((element) => visible(element) &&
+    /本次登录需要(?:进行)?验证/.test(element.textContent?.replace(/\s/g, "") || ""));
+}
+
+export async function readAssistantPage(win: Window): Promise<AssistantPageState | null> {
   if (win.location.href === "about:blank") return null;
   const url = new URL(win.location.href);
   if (!isAssistantDocument(url)) throw new Error("助手跳转到了不匹配的登录地址");
+  if (prepareAssistantLogin(win)) return null;
   const doc = win.document;
   if (doc.readyState === "loading") return null;
+  let sessionReady = false;
+  let chatReady = false;
+  let initializationError: string | undefined;
+  if (url.origin === ASSISTANT_ORIGIN) {
+    try {
+      sessionReady = await isAssistantHttpReady(win);
+      chatReady = sessionReady && await isAssistantHttpReady(win, { requireModel: true });
+    } catch (error) {
+      initializationError = error instanceof AssistantHttpError ? error.message : "助手协议初始化失败，请刷新页面";
+    }
+  }
+  if (win.document !== doc || win.location.href !== url.href) return null;
   const error = doc.querySelector(".el-message--error, .el-form-item__error");
+  const verificationRequired = requiresVerification(doc, url.origin);
   return {
     pageId: assistantPageId(doc),
     origin: url.origin,
     hash: url.hash.split("?")[0],
-    chatReady: url.origin === ASSISTANT_ORIGIN && url.hash.startsWith("#/aichat") && isAssistantHttpReady(win),
-    verificationRequired: Array.from(doc.querySelectorAll(
-      'input[autocomplete="one-time-code"], input[placeholder*="验证码"], .geetest_panel, .yidun_popup',
-    )).some(visible),
-    loginFormReady: url.origin === IAM_ORIGIN && url.hash.startsWith("#/universal/login") && Boolean(loginForm(doc)),
+    sessionReady, chatReady,
+    ...(initializationError ? { initializationError } : {}),
+    verificationRequired,
+    loginEntryReady: url.origin === ASSISTANT_ORIGIN && Boolean(loginEntry(doc)),
+    loginFormReady: !verificationRequired && url.origin === IAM_ORIGIN &&
+      isAssistantLoginRoute(url.hash) && Boolean(loginForm(doc)),
     loginError: Boolean(error && visible(error)),
   };
 }
@@ -109,7 +158,7 @@ export function styleAssistantLogin(win: Window) {
 
 /** 浏览器接收端与 Electron 直接通道共用的页面操作。 */
 export async function executeAssistantPage(win: Window, request: AssistantPageRequest): Promise<unknown> {
-  const state = readAssistantPage(win);
+  const state = await readAssistantPage(win);
   if (request.action === "state") return state;
   if (!state) throw new Error("助手页面尚未就绪");
   const doc = win.document;
@@ -119,16 +168,12 @@ export async function executeAssistantPage(win: Window, request: AssistantPageRe
       return;
     case "startLogin": {
       if (state.origin !== ASSISTANT_ORIGIN) throw new Error("助手登录入口不匹配");
-      if (!state.hash.startsWith("#/login") && !state.hash.startsWith("#/aichat")) {
-        win.location.hash = "#/aichat";
-      }
-      const button = Array.from(doc.querySelectorAll("button")).find(
-        (item) => item.textContent?.trim() === "立即登录" && visible(item),
-      );
+      const button = loginEntry(doc);
       button?.click();
       return Boolean(button);
     }
     case "submitLogin": {
+      if (state.verificationRequired) return "verification-required";
       if (!state.loginFormReady) throw new Error("助手登录表单尚未就绪");
       const form = loginForm(doc)!;
       const { username, password } = request.credentials;
@@ -145,7 +190,7 @@ export async function executeAssistantPage(win: Window, request: AssistantPageRe
       }
       request.credentials.password = "";
       form.button.click();
-      return;
+      return "submitted";
     }
     case "clearSession":
       if (state.origin !== ASSISTANT_ORIGIN) throw new Error("助手退出页面不匹配");
@@ -158,7 +203,8 @@ export async function executeAssistantPage(win: Window, request: AssistantPageRe
     case "identity":
       return readAssistantIdentity(win);
     case "chat":
-      if (!state.chatReady) throw new AssistantHttpError("unauthorized", "助手登录状态已失效", 401, true);
+      if (!state.sessionReady) throw new AssistantHttpError("unauthorized", "助手登录状态已失效", 401, true);
+      if (!state.chatReady) throw new AssistantHttpError("configuration", "助手云端模型尚未就绪");
       if (typeof request.question !== "string" || !request.question || request.question.length > 10_000) {
         throw new Error("助手对话参数无效");
       }

@@ -28,6 +28,10 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
     ...eventTarget(),
     name: "CTYunPCKeepAlive-assistant",
     location: new URL(url),
+    history: {
+      state: { fixture: true },
+      replaceState(state, _title, value) { this.state = state; child.location.href = value; },
+    },
     localStorage: memoryStorage(),
     sessionStorage: memoryStorage(),
     innerWidth: 900,
@@ -39,7 +43,7 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
       get value() { return this.current || ""; }
       dispatchEvent() {}
     },
-    httpReady: true,
+    httpReady: !new URL(url).hash.startsWith("#/login"),
     tenantIds: ["tenant-a"],
   };
   const sent = [];
@@ -73,13 +77,18 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
     onNavigate: (value) => value,
     onSubmit: () => {},
     loginClicks: 0,
+    reloads: 0,
     verificationRequired: false,
+    verificationMessage: "",
+    verificationMessageHidden: false,
     loginError: false,
     stop: () => stopReceiver(),
     navigate(value) {
       stopReceiver();
       child.location = new URL(fixture.onNavigate(value));
-      child.location.reload = () => fixture.navigate(child.location.href);
+      child.httpReady = child.location.origin === "https://eaichat.ctyun.cn" &&
+        !child.location.hash.startsWith("#/login");
+      child.location.reload = reload;
       child.document = makeDocument();
       stopReceiver = installReceiver(child);
       frame.emit("load", {});
@@ -96,13 +105,17 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
       getElementById: () => ({}),
       querySelector(selector) {
         if (selector.includes("el-message")) return fixture.loginError ? visibleElement : null;
-        if (!child.location.hash.startsWith("#/universal/login")) return null;
+        if (!/^#\/(?:universal\/)?login(?:\?|$)/.test(child.location.hash)) return null;
         if (selector.includes("手机号/邮箱/账号名")) return username;
         if (selector.includes('placeholder="密码"')) return password;
         return null;
       },
       querySelectorAll(selector) {
         if (selector.includes("one-time-code")) return fixture.verificationRequired ? [visibleElement] : [];
+        if (selector.includes(".el-message")) return fixture.verificationMessage ? [{
+          ...visibleElement, textContent: fixture.verificationMessage,
+          display: fixture.verificationMessageHidden ? "none" : "block",
+        }] : [];
         if (selector !== "button") return [];
         if (child.location.origin === "https://desk.ctyun.cn") {
           return [{ textContent: "安全登录", disabled: false, click: () => fixture.onSubmit({ username: username.value, password: password.value }) }];
@@ -116,6 +129,10 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
     const visibleElement = { ownerDocument: doc, getClientRects: () => [{}] };
     return doc;
   }
+  function reload() {
+    fixture.reloads++;
+    queueMicrotask(() => fixture.navigate(child.location.href));
+  }
   Object.defineProperties(frame, {
     contentDocument: { get() { throw new Error("父页面不能读取跨域 contentDocument"); } },
     src: {
@@ -124,7 +141,7 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
     },
   });
   child.document = makeDocument();
-  child.location.reload = () => fixture.navigate(child.location.href);
+  child.location.reload = reload;
   stopReceiver = installReceiver(child);
   return fixture;
 }

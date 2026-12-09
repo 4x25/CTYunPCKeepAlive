@@ -57,8 +57,8 @@ function isRetryableAuthError(error: unknown): error is AssistantHttpError {
 }
 
 /** 助手接口统一登录与 401 重登；只重试明确未被接收的鉴权失败。 */
-async function withAssistantRetry<T>(action: () => Promise<T>): Promise<T> {
-  await ensureAssistantSession({ reportFailure: false });
+async function withAssistantRetry<T>(action: () => Promise<T>, retryInitialization = false): Promise<T> {
+  await ensureAssistantSession({ reportFailure: false, retryInitialization });
   try {
     return await action();
   } catch (error) {
@@ -191,8 +191,8 @@ export async function receiveTokenTask(taskDefId: number, progress: number): Pro
   logger.info("mission", "token.checkin.received", "Token 任务领取成功", { taskDefId });
 }
 
-export async function fetchTokenSnapshot(): Promise<TokenSnapshot> {
-  const bodies = await withAssistantRetry(readTokenBodies);
+export async function fetchTokenSnapshot(options: { retryInitialization?: boolean } = {}): Promise<TokenSnapshot> {
+  const bodies = await withAssistantRetry(readTokenBodies, options.retryInitialization);
 
   const parsed = parseTokenBodies(bodies);
   const snapshot: TokenSnapshot = {

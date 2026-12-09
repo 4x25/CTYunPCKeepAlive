@@ -11,6 +11,7 @@ registerHooks({
   },
 });
 const { isAssistantHttpReady, requestAssistantJson, sendAssistantMessage } = await import("../src/utils/assistant-http.ts");
+const { readAssistantIdentity } = await import("../src/utils/assistant-identity.ts");
 
 function fixture() {
   const store = {
@@ -40,7 +41,7 @@ function fixture() {
   const chunks = [];
   chunks.push = (chunk) => chunk[2](runtime);
   const win = {
-    document: {}, location: new URL("https://eaichat.ctyun.cn/chat/#/aichat"),
+    document: { querySelectorAll: () => [] }, location: new URL("https://eaichat.ctyun.cn/chat/#/aichat"),
     webpackChunkecloud_ai_assistant_web: chunks, AbortController,
     async fetch(url, init) {
       assert.equal(this, win, "使用 iframe 的 fetch 上下文");
@@ -59,22 +60,120 @@ function fixture() {
 
 test("按协议特征发现 SDK，使用 iframe fetch、认证、租户和签名直接完成对话", async () => {
   const { win } = fixture();
-  assert.equal(isAssistantHttpReady(win), true);
+  assert.equal(await isAssistantHttpReady(win), true);
   const result = await sendAssistantMessage(win, "fixture question");
   assert.equal(result.text, "fixture answer");
   assert.equal(result.finishReason, "stop");
 });
 
+function esmFixture() {
+  const result = fixture();
+  const { win, modules, store } = result;
+  delete win.webpackChunkecloud_ai_assistant_web;
+  win.location = new URL("https://eaichat.ctyun.cn/chat/#/mindo/s");
+  const moduleUrl = "https://eaichat.ctyun.cn/chat/js/apis-fixture.js";
+  const exports = {
+    ...modules.auth, ...modules.signing,
+    store, storeAlias: store,
+    // 新版将接口函数一起导出，不能把含 wenc 路径的业务函数误认成 URL 转换器。
+    queryCloudDesktop: () => "/ai/portal/wenc/v1/cospace/queryYunComputerStatus",
+    tenantList: () => {
+      void "/ai/portal/v2/user/queryUserTenantInfo";
+      return { data: { data: { data: [{ tenantIdStr: "fixture-tenant" }] } } };
+    },
+  };
+  win.document.querySelectorAll = () => [
+    { getAttribute: (name) => name === "href" ? moduleUrl : null },
+    { getAttribute: (name) => name === "href" ? "/chat/js/apis-fixture.js" : null },
+    { getAttribute: () => "https://example.invalid/chat/js/apis-fixture.js" },
+  ];
+  result.imports = 0;
+  result.load = async () => exports;
+  win.Function = function (arg, body) {
+    assert.equal(this, win, "使用助手 iframe 的模块执行环境");
+    assert.equal(arg, "url");
+    assert.equal(body, "return import(url)");
+    return (url) => {
+      assert.equal(url, moduleUrl, "只导入官方页面资源清单中的同源协议模块");
+      result.imports++;
+      return result.load();
+    };
+  };
+  return result;
+}
+
+test("新版 ESM 页面共享官方模块单例，兼容合并导出及新路由", async () => {
+  const fixture = esmFixture();
+  const ready = await Promise.all(Array.from({ length: 20 }, () => isAssistantHttpReady(fixture.win)));
+  assert.ok(ready.every(Boolean));
+  assert.equal(fixture.imports, 1);
+  assert.deepEqual(await readAssistantIdentity(fixture.win), { tenantIds: ["fixture-tenant"] });
+  assert.equal((await sendAssistantMessage(fixture.win, "fixture question")).text, "fixture answer");
+  assert.equal(fixture.imports, 1);
+});
+
+test("Token 登录就绪不依赖旧聊天模型，发送聊天时仍验证模型", async () => {
+  const { win, store } = esmFixture();
+  delete store.getters["industry/curIndustryModel"];
+  assert.equal(await isAssistantHttpReady(win), true);
+  assert.equal(await isAssistantHttpReady(win, { requireModel: true }), false);
+  win.fetch = async () => new Response(JSON.stringify({ resultCode: 0, data: {} }));
+  assert.deepEqual(await requestAssistantJson(win, "/ai/portal/v1/platform/cp/usage/summry"), { resultCode: 0, data: {} });
+  await assert.rejects(sendAssistantMessage(win, "fixture question"), /云端模型尚未就绪/);
+  store.getters["industry/curIndustryModel"] = "__local__fixture";
+  assert.equal(await isAssistantHttpReady(win, { requireModel: true }), false);
+  store.getters["industry/curIndustryModel"] = "fixture-model";
+  assert.equal(await isAssistantHttpReady(win, { requireModel: true }), true);
+});
+
+test("ESM 加载失败只尝试一次，重复探测保留具体错误而不反复导入", async () => {
+  const fixture = esmFixture();
+  fixture.load = async () => { throw new Error("fixture import failed"); };
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(isAssistantHttpReady(fixture.win), /协议模块加载失败/);
+  }
+  assert.equal(fixture.imports, 1);
+});
+
+test("ESM 导入挂起有期限，迟到完成不能恢复已失败文档的探测", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = esmFixture();
+  let finish;
+  fixture.load = () => new Promise((resolve) => { finish = resolve; });
+  const result = assert.rejects(isAssistantHttpReady(fixture.win), /协议模块加载超时/);
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(15_000);
+  await result;
+  finish({});
+  await assert.rejects(isAssistantHttpReady(fixture.win), /协议模块加载超时/);
+  assert.equal(fixture.imports, 1);
+});
+
+test("ESM 导入期间换页，旧模块不会被缓存成新页面会话", async () => {
+  const fixture = esmFixture();
+  const originalLoad = fixture.load;
+  let finish;
+  fixture.load = () => new Promise((resolve) => { finish = resolve; });
+  const ready = isAssistantHttpReady(fixture.win);
+  await new Promise((resolve) => setImmediate(resolve));
+  fixture.win.document = { ...fixture.win.document };
+  finish(await originalLoad());
+  assert.equal(await ready, false);
+  fixture.load = originalLoad;
+  assert.equal(await isAssistantHttpReady(fixture.win), true);
+  assert.equal(fixture.imports, 2);
+});
+
 test("来源不符、SDK 缺失和签名跳转外域均在发送前失败", async () => {
   const { win } = fixture();
   win.location = new URL("https://example.invalid/");
-  assert.equal(isAssistantHttpReady(win), false);
+  assert.equal(await isAssistantHttpReady(win), false);
   await assert.rejects(sendAssistantMessage(win, "fixture question"), /来源不匹配/);
   win.location = new URL("https://eaichat.ctyun.cn/chat/#/aichat");
   delete win.webpackChunkecloud_ai_assistant_web;
   await assert.rejects(sendAssistantMessage(win, "fixture question"), /尚未加载/);
   const other = fixture();
-  other.modules.signing.url = function (value) { void "/ai/portal/wenc/v"; return value.replace("eaichat.ctyun.cn", "example.invalid"); };
+  other.modules.signing.url = function (value) { void "/ai/portal/v"; void "/ai/portal/wenc/v"; return value.replace("eaichat.ctyun.cn", "example.invalid"); };
   await assert.rejects(sendAssistantMessage(other.win, "fixture question"), /接口地址不匹配/);
 });
 
@@ -116,6 +215,7 @@ test("助手 JSON 接口拒绝非助手路径、业务失败与非法地址", as
 
   const other = fixture();
   other.modules.signing.url = function (value) {
+    void "/ai/portal/v";
     void "/ai/portal/wenc/v";
     return value.replace("eaichat.ctyun.cn", "example.invalid");
   };

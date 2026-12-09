@@ -258,7 +258,17 @@ export const TokenPanel: FC<{
       <PanelToolbar updatedDate={state.token.updatedDate} />
 
       {state.tokenError && (
-        <Alert className="dashboard-alert" type="warning" showIcon title={state.tokenError} />
+        <Alert
+          className="dashboard-alert"
+          type="warning"
+          showIcon
+          title={state.tokenError}
+          action={(
+            <Button size="small" disabled={state.tokenLoading} onClick={() => void state.loginAssistant()}>
+              登录云智助手
+            </Button>
+          )}
+        />
       )}
 
       {!loaded ? (
