@@ -2,7 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { hookWindow } from "./utils";
-import { unsafeWindow } from "$";
+import { pageWindow } from "./utils/page-window";
 import { appVersion, scriptVersion, isElectronClient } from "./utils/env";
 import { logger } from "./utils/logger";
 import { installCredentialCapture } from "./utils/credential-capture";
@@ -15,7 +15,7 @@ if (location.origin === MAIN_ORIGIN) {
     scriptVersion, appVersion, environment: isElectronClient ? "Electron" : "UserScript",
   });
   try {
-    hookWindow(unsafeWindow || window);
+    hookWindow(pageWindow);
   } catch (error) {
     logger.error("app", "app.initialization_failed", "页面环境初始化失败", { error });
     throw error;
@@ -37,6 +37,6 @@ if (location.origin === MAIN_ORIGIN) {
     </React.StrictMode>
   );
 } else {
-  const stopReceiver = installAssistantReceiver(unsafeWindow || window);
+  const stopReceiver = installAssistantReceiver(pageWindow);
   if (import.meta.hot) import.meta.hot.dispose(stopReceiver);
 }

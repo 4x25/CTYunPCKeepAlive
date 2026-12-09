@@ -10,7 +10,7 @@ const windowModule = asModule(`export const unsafeWindow = {
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (context.parentURL?.endsWith("/src/utils/index.ts")) {
+    if (/\/src\/utils\/(index|nativeFunctions|page-window)\.ts(?:\?|$)/.test(context.parentURL ?? "")) {
       const replacements = {
         "$": windowModule,
         "./assistant": asModule("export const doMission4 = async () => {};"),
@@ -97,6 +97,28 @@ test("主站创建原生函数 iframe，助手页和统一登录页直接使用�
     assert.deepEqual(await fetch("/fixture"), ["/fixture"]);
     assert.equal(appendedFrames.length, 1);
   }
+});
+
+test("沙箱 window 与页面窗口不同时，原生函数仍绑定页面窗口", async (t) => {
+  const sandboxWindow = { location: unsafeWindow.location };
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: sandboxWindow });
+  t.after(() => {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else delete globalThis.window;
+  });
+
+  const { setTimeout, clearTimeout, setInterval, clearInterval, fetch } = await import(
+    "../src/utils/nativeFunctions.ts?sandbox"
+  );
+  let fired = 0;
+  const timer = setTimeout(() => { fired += 1; }, 10);
+  clearTimeout.call({}, timer);
+  const interval = setInterval(() => { fired += 10; }, 10);
+  clearInterval.call({}, interval);
+  t.mock.timers.tick(20);
+  assert.equal(fired, 0);
+  assert.deepEqual(await fetch.call({}, "/sandbox-fixture"), ["/sandbox-fixture"]);
 });
 
 test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与清理", async (t) => {

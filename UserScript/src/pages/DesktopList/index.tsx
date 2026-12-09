@@ -11,7 +11,6 @@ import {
 } from "@ant-design/icons";
 import { useRequest } from "ahooks";
 import { useStore } from "zustand";
-import { unsafeWindow } from "$";
 import DesktopListItem from "../../components/DesktopListItem";
 import { PointsPanel, TokenPanel } from "../../components/TasksPanels";
 import SettingsPanel from "../../components/SettingsPanel";
@@ -22,6 +21,7 @@ import useTaskAutomation from "../../hooks/useTaskAutomation";
 import useVersionUpdate from "../../hooks/useVersionUpdate";
 import useKeepaliveCountdown from "../../hooks/useKeepaliveCountdown";
 import { canKeepalive, runKeepalive, wait } from "../../utils";
+import { pageWindow } from "../../utils/page-window";
 import { clearCredentials } from "../../utils/credentials";
 import {
   cancelManualAssistantLogin,
@@ -84,7 +84,7 @@ const DesktopList: FC<{}> = ({}) => {
 
   const { loading, data, refresh: refreshDesktop, refreshAsync: refreshDesktopAsync } = useRequest(
     () =>
-      (unsafeWindow || window).__APP__.desktop.getDesktopPageList({
+      pageWindow.__APP__.desktop.getDesktopPageList({
         getCnt: 20,
         desktopTypes: ["1", "2001", "2002"],
         desktopStateFilter: "",
@@ -278,7 +278,7 @@ const DesktopList: FC<{}> = ({}) => {
     invalidateAssistantSession();
     cancelManualAssistantLogin();
     try {
-      const auth = (unsafeWindow || window).__APP__?.auth;
+      const auth = pageWindow.__APP__?.auth;
       if (typeof auth?.logout === "function") {
         await auth.logout({ quiet: true });
       } else {

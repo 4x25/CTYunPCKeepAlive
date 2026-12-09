@@ -1,7 +1,7 @@
-import { unsafeWindow } from "$";
 import nativeFunctions, { clearTimeout, setTimeout } from "./nativeFunctions";
 import { createKeepaliveRunner } from "./keepalive-task";
 import { logger } from "./logger";
+import { pageWindow } from "./page-window";
 
 export { doMission4 } from "./assistant";
 export { canKeepalive } from "./keepalive-task";
@@ -9,7 +9,7 @@ export { canKeepalive } from "./keepalive-task";
 export const wait = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export function hookWindow(win = window) {
+export function hookWindow(win = pageWindow) {
   // 移除遥测
   win.localStorage.setItem("ctct.disabled", "1");
   // 设置云电脑纵向列表展示
@@ -90,7 +90,7 @@ export interface IDesktopInfo {
 }
 
 export const runKeepalive = createKeepaliveRunner({
-  getApp: () => (unsafeWindow || window).__APP__,
+  getApp: () => pageWindow.__APP__,
   timers: { setTimeout, clearTimeout },
   createConfig: (desktopInfo) => ({
     uri: `wss://${desktopInfo.clinkLvsInHost}/clinkProxy/${desktopInfo.desktopId}`,
@@ -102,8 +102,8 @@ export const runKeepalive = createKeepaliveRunner({
     ssl: true,
     key: desktopInfo.clientKey,
     screen: {
-      w: (unsafeWindow || window).innerWidth,
-      h: (unsafeWindow || window).innerHeight,
+      w: pageWindow.innerWidth,
+      h: pageWindow.innerHeight,
     },
     desktopId: desktopInfo.desktopId,
     token: desktopInfo.token,

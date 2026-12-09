@@ -1,4 +1,5 @@
 import { MAIN_ORIGIN } from "./assistant-auth";
+import { pageWindow } from "./page-window";
 
 const { fetch, setTimeout, setInterval, clearTimeout, clearInterval } = (() => {
   let nativeWindow: Window = window;
@@ -9,11 +10,12 @@ const { fetch, setTimeout, setInterval, clearTimeout, clearInterval } = (() => {
     nativeWindow = iframe.contentWindow!;
   }
 
-  const fetch = nativeWindow.fetch.bind(window);
-  const setTimeout = nativeWindow.setTimeout.bind(window);
-  const setInterval = nativeWindow.setInterval.bind(window);
-  const clearTimeout = nativeWindow.clearTimeout.bind(window);
-  const clearInterval = nativeWindow.clearInterval.bind(window);
+  // 原生方法必须绑定页面真实窗口，沙箱代理对象会触发 Illegal invocation。
+  const fetch = nativeWindow.fetch.bind(pageWindow);
+  const setTimeout = nativeWindow.setTimeout.bind(pageWindow);
+  const setInterval = nativeWindow.setInterval.bind(pageWindow);
+  const clearTimeout = nativeWindow.clearTimeout.bind(pageWindow);
+  const clearInterval = nativeWindow.clearInterval.bind(pageWindow);
 
   return { fetch, setTimeout, setInterval, clearTimeout, clearInterval };
 })();

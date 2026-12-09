@@ -1,7 +1,7 @@
-import { unsafeWindow } from "$";
 import { useEffect, useRef } from "react";
 import { useExternal, useRequest } from "ahooks";
 import { fetch, setTimeout, clearTimeout } from "../../utils/nativeFunctions";
+import { pageWindow } from "../../utils/page-window";
 import { logger } from "../../utils/logger";
 import {
   acquireCTYunRuntime,
@@ -17,7 +17,7 @@ export default function useCTYunSDK() {
   const startedAt = useRef(Date.now());
   const stage = useRef("获取官方运行时");
   const reported = useRef("");
-  const win = (unsafeWindow || window) as SDKWindow;
+  const win = pageWindow as SDKWindow;
 
   const { data, error } = useRequest(async () => {
     startedAt.current = Date.now();
