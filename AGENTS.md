@@ -68,6 +68,14 @@ agent-browser --session ctyun-client connect 9222
 
 ## 核心架构与约束
 
+### 页面窗口与原生 API
+
+- 用户脚本管理器沙箱里的 `window` 是包装代理对象，不是页面真实 `Window`；Electron 是把脚本注入页面主世界，此时 `unsafeWindow` 不存在。两者统一通过 `src/utils/page-window.ts` 的 `pageWindow` 拿到真实页面窗口，**全仓库只允许这一处写 `unsafeWindow || window`**，业务代码不要再重复。
+- 普通 DOM、`localStorage`、`location`、事件监听以及 `window.setTimeout(...)` 这类方法调用直接用 `window` 即可；只有以下场景必须用 `pageWindow`：
+  - 原生方法脱离原对象调用，例如从隐藏 iframe 取出的 `fetch` / `setTimeout` / `clearTimeout` 的 receiver；
+  - 读写页面主世界全局，例如 `__APP__`、`CTYunPCKeepAliveAppVersion`、`hookWindow()`。
+- 原生方法必须绑定真实 `Window`。绑定到沙箱 `window` 会抛 `Uncaught TypeError: Illegal invocation`，并连带破坏官方页面的定时器和 SDK 初始化。
+
 ### 官方页面依赖
 
 - `UserScript` 依赖天翼云页面结构和官方 `main.*` bundle：`src/layouts/ExternalLayout/useCTYunSDK.ts` 优先通过 `src/utils/ctyun-sdk.ts` 复用官方页面的 webpack 运行时，定位 Inversify 容器并解析 `desktop` / `clink` / `auth` 单例写入 `window.__APP__`；运行时入口不可用时才回退到下载官方脚本、定点替换 mount 逻辑的旧方案。官方页面改版后，容器/服务探测规则和兜底替换字符串可能需要同步调整。
@@ -87,7 +95,7 @@ agent-browser --session ctyun-client connect 9222
 - `src/utils/keepalive-task.ts` 持有完整生命周期：删除旧连接、创建/连接桌面、等待 SDK 确认、保持、清理。SDK 只有一个共享 clink 实例，**不同桌面必须串行**；同一桌面并发会被跳过。
 - 每个 SDK 请求 30 秒超时；超时后的迟到请求只能观察结算，不能恢复旧任务。不要绕过 `createKeepaliveRunner` 直接调用 `__APP__` 做保活。
 - 默认保持约 8 秒；自动积分任务由 `src/hooks/useTaskAutomation.ts` 按任务要求计算保持时长并复用同一流程，时长任务会轮询任务状态，完成提前时通过 `stopSignal` 终止连接。
-- 计时器和 `fetch` 通过 `src/utils/nativeFunctions.ts` 从隐藏 iframe 获取并绑定到当前 window；`hookWindow()` 会把被宿主篡改的计时器恢复为原生版本。改这部分时不要破坏 `this` 绑定，否则浏览器会抛 `Illegal invocation`，调度和请求都会失效。
+- 计时器和 `fetch` 通过 `src/utils/nativeFunctions.ts` 从隐藏 iframe 获取并绑定到 `pageWindow`（页面真实窗口）；`hookWindow()` 会把被宿主篡改的计时器恢复为原生版本。改这部分时不要破坏 `this` 绑定，否则浏览器会抛 `Illegal invocation`，调度和请求都会失效。
 
 ### 日志
 
