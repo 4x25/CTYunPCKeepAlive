@@ -1,7 +1,9 @@
 import { createStore } from "zustand/vanilla";
 import type { IDesktopListItem, ICTYunConfig } from "../types/ctyun";
 import type { IDesktopInfo } from "./index";
+import type { SDKTimers } from "./ctyun-sdk";
 import { createRunId, logger, type TriggerSource } from "./logger.ts";
+import { requestSDK, SDK_TIMEOUT_MS } from "./sdk-request.ts";
 
 export interface KeepaliveOptions {
   source: TriggerSource;
@@ -21,13 +23,15 @@ export interface KeepaliveResult {
 
 export const KEEPALIVE_BUSY_REASON = "任务正在执行";
 
+const HOLD_GRACE_MS = 30_000;
+const BACKGROUND_HOLD_GRACE_MS = 90_000;
+
 interface Dependencies {
   getApp: () => Window["__APP__"];
   createConfig: (info: IDesktopInfo) => ICTYunConfig;
-  timers?: {
-    setTimeout: (callback: () => void, ms: number) => number;
-    clearTimeout: (timer: number) => void;
-  };
+  browserPage?: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
+  timers?: SDKTimers;
+  now?: () => number;
 }
 
 export function canKeepalive(desktop: IDesktopListItem): boolean {
@@ -35,7 +39,9 @@ export function canKeepalive(desktop: IDesktopListItem): boolean {
 }
 
 /** Owns the complete desktop operation, including preparation and cleanup. */
-export function createKeepaliveRunner({ getApp, createConfig, timers = globalThis }: Dependencies) {
+export function createKeepaliveRunner({
+  getApp, createConfig, browserPage, timers = globalThis, now = () => performance.now(),
+}: Dependencies) {
   const runningDesktops = createStore<ReadonlySet<string>>(() => new Set());
   const pendingRequests = new Map<string, { runId: string; stage: string }>();
   const isRunning = (id: string) => runningDesktops.getState().has(id);
@@ -64,6 +70,7 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
 
     let app: Window["__APP__"] | undefined;
     let recordTouched = false;
+    let requestTimedOut = false;
     let connectionTouched = false;
     let holdTimer: number | undefined;
     let timeoutTimer: number | undefined;
@@ -89,35 +96,25 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
     const assertOwnership = () => {
       if (!ownsConnection()) throw new Error("连接已被其他操作接管");
     };
-    const request = <T>(name: string, action: () => T | Promise<T>): Promise<T> => new Promise((resolve, reject) => {
-      let expired = false;
+    const request = <T>(name: string, action: () => T | Promise<T>): Promise<T> => {
       const pending = { runId, stage: name };
-      const timer = timers.setTimeout(() => {
-        expired = true;
-        pendingRequests.set(desktop.id, pending);
-        reject(new Error(`${name}超时（30 秒）`));
-      }, 30_000);
-      const settleLate = (outcome: "resolved" | "rejected", error?: unknown) => {
-        if (pendingRequests.get(desktop.id) !== pending) return;
-        pendingRequests.delete(desktop.id);
-        logger[outcome === "resolved" ? "info" : "warn"]("keepalive", "request.settled",
-          "上次超时请求已结束，该桌面可在下一轮重试", { ...context, stage: name, outcome, error });
-      };
-      // The SDK requests cannot be aborted. After expiry only observe settlement;
-      // keep that desktop quarantined, and never resume the abandoned task.
-      Promise.resolve().then(() => {
+      return requestSDK(name, () => {
         assertOwnership();
         return action();
-      }).then((value) => {
-        timers.clearTimeout(timer);
-        if (expired) settleLate("resolved");
-        else resolve(value);
-      }, (error) => {
-        timers.clearTimeout(timer);
-        if (expired) settleLate("rejected", error);
-        else reject(error);
+      }, {
+        timers, now,
+        onTimeout() {
+          requestTimedOut = true;
+          pendingRequests.set(desktop.id, pending);
+        },
+        onLate(outcome, error) {
+          if (pendingRequests.get(desktop.id) !== pending) return;
+          pendingRequests.delete(desktop.id);
+          logger[outcome === "resolved" ? "info" : "warn"]("keepalive", "request.settled",
+            "上次超时请求已结束，该桌面可在下一轮重试", { ...context, stage: name, outcome, error });
+        },
       });
-    });
+    };
 
     try {
       assertActive();
@@ -152,6 +149,11 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
       const client = app.clink;
       const requestedAt = Date.now();
       let onAbort: (() => void) | undefined;
+      let holdGraceMs = HOLD_GRACE_MS;
+      // 回到前台后才收到保持结束回调时，也要计入本次保持期间的后台节流。
+      const trackVisibility = () => {
+        if (browserPage?.visibilityState === "hidden") holdGraceMs = BACKGROUND_HOLD_GRACE_MS;
+      };
       try {
         await new Promise<void>((resolve, reject) => {
           onAbort = () => {
@@ -165,26 +167,34 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
           stopSignal?.addEventListener("abort", onAbort, { once: true });
           const startHold = () => {
             stage = connectedAt === undefined ? "保持连接请求" : "保持已确认连接";
-            const holdStartedAt = Date.now();
+            const holdStartedAt = now();
             if (timeoutTimer !== undefined) timers.clearTimeout(timeoutTimer);
-            const timeout = () => reject(new Error(`保活等待超时（计划 ${holdMs / 1000} 秒，宽限 30 秒）`));
-            holdTimer = timers.setTimeout(() => {
+            trackVisibility();
+            browserPage?.addEventListener("visibilitychange", trackVisibility);
+            // 后台可能将正常回调和兜底回调合并唤醒，两者按同一实际耗时判定。
+            const finishHold = () => {
+              trackVisibility();
               if (connectionContext !== undefined && client.context !== connectionContext) {
                 reject(new Error("连接已被其他操作替换"));
-              } else if (Date.now() - holdStartedAt > holdMs + 30_000) timeout();
-              else resolve();
-            }, holdMs);
-            timeoutTimer = timers.setTimeout(timeout, holdMs + 30_000);
+              } else if (now() - holdStartedAt > holdMs + holdGraceMs) {
+                reject(new Error(`保活等待超时（计划 ${holdMs / 1000} 秒，宽限 ${holdGraceMs / 1000} 秒）`));
+              } else resolve();
+            };
+            holdTimer = timers.setTimeout(finishHold, holdMs);
+            timeoutTimer = timers.setTimeout(finishHold, holdMs + holdGraceMs);
           };
           const observable = typeof client.onClinkStateChange?.on === "function" &&
             typeof client.onClinkStateChange?.off === "function";
           if (observable) {
+            const confirmDeadline = now() + SDK_TIMEOUT_MS;
+            const failConfirmation = () => reject(new Error("等待 SDK 确认连接超时（30 秒）"));
             stateListener = (event) => {
               if (connectionContext !== undefined && client.context !== connectionContext) return;
               if (lastState === event.state) return;
               lastState = event.state;
               // Verified against the official SDK: 2=CONNECTED, 3=FIRSTIMAGE, 4=DISCONNECTED, 5=CONNECTFAILED.
               if ((event.state === 2 || event.state === 3) && connectedAt === undefined) {
+                if (now() >= confirmDeadline) return failConfirmation();
                 connectedAt = Date.now();
                 logger.info("keepalive", "connection.connected", "SDK 已确认云电脑连接", {
                   ...context, connectDurationMs: connectedAt - requestedAt,
@@ -197,8 +207,8 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
                 logger.debug("keepalive", "connection.state", "SDK 连接状态变化", { ...context, state: event.state });
               }
             };
+            timeoutTimer = timers.setTimeout(failConfirmation, SDK_TIMEOUT_MS);
             client.onClinkStateChange!.on(stateListener);
-            timeoutTimer = timers.setTimeout(() => reject(new Error("等待 SDK 确认连接超时（30 秒）")), 30_000);
           }
           assertActive();
           try {
@@ -212,6 +222,7 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
         });
       } finally {
         if (onAbort) stopSignal?.removeEventListener("abort", onAbort);
+        browserPage?.removeEventListener("visibilitychange", trackVisibility);
       }
       assertActive();
     } catch (error) {
@@ -246,8 +257,10 @@ export function createKeepaliveRunner({ getApp, createConfig, timers = globalThi
               try { currentApp.clink.exit(); } finally { expectedContext = currentApp.clink.context; }
             });
           }
-          if (pendingRequests.has(desktop.id)) {
-            cleanupSkipped = "等待超时请求结束后，由下一轮重新整理连接记录";
+          if (requestTimedOut) {
+            cleanupSkipped = pendingRequests.has(desktop.id)
+              ? "等待超时请求结束后，由下一轮重新整理连接记录"
+              : "请求已超时，由下一轮重新整理连接记录";
           } else if (recordTouched && ownsConnection()) {
             try {
               await request("删除连接记录", () => currentApp.desktop.deleteDesktopConnection(desktop.id));

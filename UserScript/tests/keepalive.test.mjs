@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { beforeEach, test } from "node:test";
 import { createKeepaliveRunner } from "../src/utils/keepalive-task.ts";
 import { logStore } from "../src/utils/logger.ts";
@@ -8,7 +9,7 @@ const desktop = (id = "desk-1") => ({ id, objName: `电脑 ${id}`, useStatus: "2
 const terminalLogs = () => logStore.getState().logs.filter((entry) =>
   ["keepalive.completed", "keepalive.unconfirmed", "keepalive.failed"].includes(entry.event));
 
-function fixture({ autoConnect = true, observable = true } = {}) {
+function fixture({ autoConnect = true, observable = true, browserPage } = {}) {
   const listeners = new Set();
   const calls = [];
   let connections = 0;
@@ -34,6 +35,8 @@ function fixture({ autoConnect = true, observable = true } = {}) {
   };
   const run = createKeepaliveRunner({
     getApp: () => app,
+    browserPage,
+    now: () => Date.now(),
     createConfig: (info) => ({ desktopId: info.desktopId, token: "connection-token-fixture" }),
   });
   return { app, run, calls, emit, listeners };
@@ -112,14 +115,81 @@ test("连接确认超时只产生失败终态，迟到的连接事件不起作�
   assert.equal(listeners.size, 0);
 });
 
+test("超时回调尚未派发时，超过 30 秒的 SDK 请求结果只解除占用，不恢复旧任务", async (t) => {
+  const { run, app, calls } = fixture();
+  const request = Promise.withResolvers();
+  app.desktop.connectDesktop = () => request.promise;
+  const flight = run(desktop(), { source: "scheduled" });
+  await flush();
+  t.mock.timers.setTime(Date.now() + 40_000);
+  request.resolve({ connectionInfo: { desktopInfo: { desktopId: "desk-1" } } });
+  const result = await flight;
+  assert.equal(result.status, "failed");
+  assert.match(result.error.message, /获取连接信息超时/);
+  assert.deepEqual(calls, [["delete", "desk-1"], ["create", "desk-1"]]);
+  assert.equal(run.blockedReason("desk-1"), undefined);
+  t.mock.timers.tick(60_000);
+  assert.equal(terminalLogs().length, 1);
+  assert.equal(run.blockedReason("desk-1"), undefined);
+});
+
+test("后台连接确认在第 40 秒先于超时回调返回时，不进入保持阶段", async (t) => {
+  const browserPage = Object.assign(new EventTarget(), { visibilityState: "hidden" });
+  const { run, emit, listeners } = fixture({ autoConnect: false, browserPage });
+  const flight = run(desktop(), { source: "scheduled" });
+  await flush();
+  t.mock.timers.setTime(Date.now() + 40_000);
+  emit(2);
+  const result = await flight;
+  assert.equal(result.status, "failed");
+  assert.match(result.error.message, /确认连接超时/);
+  assert.equal(logStore.getState().logs.some((entry) => entry.event === "connection.connected"), false);
+  assert.equal(listeners.size, 0);
+  assert.equal(getEventListeners(browserPage, "visibilitychange").length, 0);
+});
+
 test("保持期间提前断开被记录为失败", async () => {
-  const { run, emit } = fixture();
+  const browserPage = Object.assign(new EventTarget(), { visibilityState: "hidden" });
+  const { run, emit } = fixture({ browserPage });
   const flight = run(desktop(), { source: "manual" });
   await flush();
   emit(4);
   assert.equal((await flight).status, "failed");
   assert.equal(terminalLogs()[0].context.state, 4);
   assert.match(terminalLogs()[0].context.error.message, /提前断开/);
+  assert.equal(getEventListeners(browserPage, "visibilitychange").length, 0);
+});
+
+test("保持中切到后台，恢复可见后两个回调一起晚到仍只清理一次", async (t) => {
+  const browserPage = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const { run, calls } = fixture({ browserPage });
+  const flight = run(desktop(), { source: "scheduled" });
+  await flush();
+  browserPage.visibilityState = "hidden";
+  browserPage.dispatchEvent(new Event("visibilitychange"));
+  t.mock.timers.setTime(Date.now() + 60_000);
+  browserPage.visibilityState = "visible";
+  browserPage.dispatchEvent(new Event("visibilitychange"));
+  t.mock.timers.tick(0);
+  assert.equal((await flight).status, "completed");
+  assert.equal(terminalLogs()[0].context.connectedDurationMs, 60_000);
+  assert.equal(calls.filter(([action]) => action === "exit").length, 1);
+  assert.equal(getEventListeners(browserPage, "visibilitychange").length, 0);
+});
+
+test("仅浏览器后台保持回调使用 90 秒宽限，超过宽限仍失败", async (t) => {
+  for (const [visibilityState, elapsed, grace] of [
+    [undefined, 60_000, 30], ["visible", 60_000, 30], ["hidden", 98_001, 90],
+  ]) {
+    const browserPage = visibilityState && Object.assign(new EventTarget(), { visibilityState });
+    const { run } = fixture({ browserPage });
+    const flight = run(desktop(), { source: "scheduled" });
+    await flush();
+    t.mock.timers.tick(elapsed);
+    const result = await flight;
+    assert.equal(result.status, "failed");
+    assert.match(result.error.message, new RegExp(`宽限 ${grace} 秒`));
+  }
 });
 
 test("成功保持但清理失败不会写成功日志，其他清理动作继续执行", async (t) => {

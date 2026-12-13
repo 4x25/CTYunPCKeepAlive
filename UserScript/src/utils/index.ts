@@ -1,5 +1,6 @@
 import nativeFunctions, { clearTimeout, setTimeout } from "./nativeFunctions";
 import { createKeepaliveRunner } from "./keepalive-task";
+import { isElectronClient } from "./env";
 import { logger } from "./logger";
 import { pageWindow } from "./page-window";
 
@@ -91,6 +92,7 @@ export interface IDesktopInfo {
 
 export const runKeepalive = createKeepaliveRunner({
   getApp: () => pageWindow.__APP__,
+  browserPage: isElectronClient ? undefined : document,
   timers: { setTimeout, clearTimeout },
   createConfig: (desktopInfo) => ({
     uri: `wss://${desktopInfo.clinkLvsInHost}/clinkProxy/${desktopInfo.desktopId}`,

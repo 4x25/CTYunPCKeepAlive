@@ -13,6 +13,7 @@ registerHooks({
     if (/\/src\/utils\/(index|nativeFunctions|page-window)\.ts(?:\?|$)/.test(context.parentURL ?? "")) {
       const replacements = {
         "$": windowModule,
+        "./env": asModule("export const isElectronClient = false;"),
         "./assistant": asModule("export const doMission4 = async () => {};"),
       };
       if (replacements[specifier]) return { url: replacements[specifier], shortCircuit: true };
@@ -43,10 +44,11 @@ Object.assign(unsafeWindow, rawFunctions);
 Object.defineProperty(globalThis, "window", { configurable: true, value: unsafeWindow });
 Object.defineProperty(globalThis, "document", {
   configurable: true,
-  value: {
+  value: Object.assign(new EventTarget(), {
+    visibilityState: "visible",
     createElement: () => ({ style: {}, contentWindow: rawFunctions }),
     body: { appendChild: (frame) => appendedFrames.push(frame) },
-  },
+  }),
 });
 after(() => {
   if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);

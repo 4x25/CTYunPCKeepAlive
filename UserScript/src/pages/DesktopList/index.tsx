@@ -21,7 +21,9 @@ import useTaskAutomation from "../../hooks/useTaskAutomation";
 import useVersionUpdate from "../../hooks/useVersionUpdate";
 import useKeepaliveCountdown from "../../hooks/useKeepaliveCountdown";
 import { canKeepalive, runKeepalive, wait } from "../../utils";
+import nativeFunctions from "../../utils/nativeFunctions";
 import { pageWindow } from "../../utils/page-window";
+import { createDesktopListRequest } from "../../utils/sdk-request";
 import { clearCredentials } from "../../utils/credentials";
 import {
   cancelManualAssistantLogin,
@@ -67,9 +69,6 @@ const DesktopList: FC<{}> = ({}) => {
   const version = useVersionUpdate();
   const [activeTab, setActiveTab] = useState<WorkbenchTabKey>("desktop");
   const runningIds = useStore(runKeepalive.runningDesktops);
-  const [scheduledRunning, setScheduledRunning] = useState(false);
-  const [scheduleCycle, setScheduleCycle] = useState(0);
-  const announcedSchedule = useRef("");
   const previousList = useRef<string | undefined>(undefined);
   const previousListError = useRef<string | undefined>(undefined);
   const mounted = useRef(true);
@@ -82,13 +81,9 @@ const DesktopList: FC<{}> = ({}) => {
     };
   }, []);
 
-  const { loading, data, refresh: refreshDesktop, refreshAsync: refreshDesktopAsync } = useRequest(
-    () =>
-      pageWindow.__APP__.desktop.getDesktopPageList({
-        getCnt: 20,
-        desktopTypes: ["1", "2001", "2002"],
-        desktopStateFilter: "",
-      }),
+  const [desktopList] = useState(() => createDesktopListRequest(() => pageWindow.__APP__.desktop, nativeFunctions));
+  const { loading, data, refresh: refreshDesktop } = useRequest(
+    desktopList.load,
     {
       pollingInterval: 60 * 60 * 1000,
       pollingWhenHidden: false,
@@ -179,7 +174,7 @@ const DesktopList: FC<{}> = ({}) => {
     }
     let desktops = data ?? [];
     try {
-      desktops = (await refreshDesktopAsync()) ?? desktops;
+      desktops = await desktopList.refreshForBatch(refreshDesktop);
     } catch (error) {
       logger.warn("scheduler", "batch.refresh_failed", "补跑前刷新桌面列表失败，使用最近一次数据", { error });
     }
@@ -212,29 +207,9 @@ const DesktopList: FC<{}> = ({}) => {
     });
   };
 
-  const onCountdownEnd = async () => {
-    setScheduledRunning(true);
-    try {
-      await runBatch("scheduled");
-    } catch (error) {
-      logger.error("scheduler", "batch.failed", "自动保活调度异常", { error });
-    } finally {
-      setScheduledRunning(false);
-      setScheduleCycle((cycle) => cycle + 1);
-    }
-  };
-
-  const { percent: countdownPercent, running: countdownRunning } = useKeepaliveCountdown(interval, onCountdownEnd);
-
-  useEffect(() => {
-    const key = `${interval}:${scheduleCycle}`;
-    if (scheduledRunning || announcedSchedule.current === key) return;
-    announcedSchedule.current = key;
-    logger.info("scheduler", "schedule.ready", "已安排下一轮自动保活", {
-      intervalMinutes: interval,
-      expectedAt: new Date(Date.now() + interval * 60_000).toISOString(),
-    });
-  }, [interval, scheduledRunning, scheduleCycle]);
+  const { percent: countdownPercent, running: countdownRunning } = useKeepaliveCountdown(
+    interval, () => runBatch("scheduled"),
+  );
 
   useEffect(() => {
     const app = document.getElementById("app");
