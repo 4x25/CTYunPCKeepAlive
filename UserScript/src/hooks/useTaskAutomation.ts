@@ -91,6 +91,7 @@ export default function useTaskAutomation({
   const checkinFlight = useRef<Promise<TaskRunResult> | null>(null);
   const sdkTaskBusy = useRef(false);
   const activeControllers = useRef<Set<AbortController>>(new Set());
+  const delayedPointRefreshTimers = useRef<Set<number>>(new Set());
   const alive = useRef(true);
   const runPointTaskRef = useRef<(taskDefId: number, source?: TriggerSource, options?: TaskRunOptions) => Promise<TaskRunResult>>(
     () => Promise.resolve("skipped"),
@@ -112,6 +113,8 @@ export default function useTaskAutomation({
     return () => {
       alive.current = false;
       for (const controller of activeControllers.current) controller.abort();
+      for (const timer of delayedPointRefreshTimers.current) nativeClearTimeout(timer);
+      delayedPointRefreshTimers.current.clear();
     };
   }, []);
 
@@ -124,6 +127,21 @@ export default function useTaskAutomation({
     if (running) runningRef.current.add(key);
     else runningRef.current.delete(key);
     setRunningKeys(new Set(runningRef.current));
+  }, []);
+
+  const scheduleDelayedPointRefreshes = useCallback(() => {
+    const scheduleRefresh = (delayMs: number, nextDelayMs?: number): void => {
+      let timer = 0;
+      timer = nativeSetTimeout(() => {
+        delayedPointRefreshTimers.current.delete(timer);
+        if (!alive.current) return;
+        void refreshPointsRef.current({ quiet: true });
+        if (nextDelayMs !== undefined) scheduleRefresh(nextDelayMs);
+      }, delayMs);
+      delayedPointRefreshTimers.current.add(timer);
+    };
+
+    scheduleRefresh(3_000, 9_000);
   }, []);
 
   const runLoginTask = useCallback(async (source: TriggerSource): Promise<TaskRunSummary> => {
@@ -445,8 +463,9 @@ export default function useTaskAutomation({
       if (isSdkTask) sdkTaskBusy.current = false;
       markRunning(key, false);
       void refreshPoints({ quiet: true });
+      if (alive.current) scheduleDelayedPointRefreshes();
     }
-  }, [markRunning, message, notification, refreshPoints, runDurationTask, runLoginTask]);
+  }, [markRunning, message, notification, refreshPoints, runDurationTask, runLoginTask, scheduleDelayedPointRefreshes]);
 
   runPointTaskRef.current = runPointTask;
 
