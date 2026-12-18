@@ -1,8 +1,9 @@
 # prod
 dist/
+.nsh/
+release/
 
 # dev
-.hono/
 .yarn/
 !.yarn/releases
 .vscode/*
@@ -14,7 +15,6 @@ dist/
 
 # deps
 node_modules/
-package-lock.json
 
 # env
 .env

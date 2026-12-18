@@ -2,28 +2,28 @@
   "name": "ctyun-pc-keep-alive",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build --mode client && vite build",
-    "start": "cd dist && node index.js"
+    "dev": "node scripts/desktop.mjs dev",
+    "build": "node scripts/desktop.mjs build",
+    "start": "node scripts/desktop.mjs run",
+    "test": "node scripts/desktop.mjs check",
+    "desktop:demo": "node scripts/desktop.mjs demo",
+    "desktop:check": "node scripts/desktop.mjs check",
+    "desktop:linux": "node scripts/desktop.mjs linux",
+    "desktop:windows": "node scripts/desktop.mjs windows",
+    "desktop:build": "node scripts/desktop.mjs linux windows"
   },
   "private": true,
   "dependencies": {
-    "@lobehub/icons": "^6.0.0",
     "@lobehub/icons-static-svg": "^1.95.1",
+    "@noble/ciphers": "2.5.0",
     "dayjs": "^1.11.23",
-    "eruda": "^3.4.3",
     "heroicons": "^2.2.0",
-    "hono": "^4.13.13",
-    "honox": "0.1.61",
+    "node-rsa": "2.1.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@hono/vite-build": "^1.11.1",
-    "@hono/vite-dev-server": "^0.26.1",
-    "@tailwindcss/vite": "^4.3.2",
-    "@types/node": "^26.6.5",
-    "daisyui": "^5.7.50",
-    "tailwindcss": "^4.3.2",
-    "vite": "^8.1.4"
+    "fflate": "^0.8.4",
+    "tar": "^8.1.9",
+    "typescript": "^5.9.3"
   }
 }

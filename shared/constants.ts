@@ -1,7 +1,3 @@
-/**
- * 前后端共享常量。不得 import app/ 或 server/ 下的任何文件。
- */
-
 /** 账号数量上限：避免并发请求过密（api.md §1.2 / backend-design §2.2） */
 export const MAX_ACCOUNTS = 10
 
@@ -13,7 +9,7 @@ export const DEFAULT_INTERVAL_MINUTES = 19
 /** 积分任务时间窗口默认值 */
 export const DEFAULT_POINTS_WINDOW = { winStart: '09:00', winEnd: '11:30' } as const
 
-/** 时长型任务（totalProgress 单位为秒；映射表由前端维护，api.md §2.4） */
+/** 时长型任务的 totalProgress 单位为秒。 */
 export const TASK_DURATION_IDS = [1003, 1105, 1106] as const
 
 /**
@@ -22,7 +18,7 @@ export const TASK_DURATION_IDS = [1003, 1105, 1106] as const
  */
 export const TASK_EXECUTABLE_IDS = [1004, 1102] as const
 
-/** 不可自动执行任务的固定提示（前后端共用，不含任务 ID） */
+/** 不可自动执行任务的固定提示（共用，不含任务 ID） */
 export const TASK_UNSUPPORTED_REASON: Record<number, string> = {
   1002: '需真实连接云电脑后自动完成，工具不代为连接',
   1003: '需保持云电脑在线累计时长，本期不自动执行',
@@ -35,23 +31,20 @@ export const TASK_UNSUPPORTED_REASON: Record<number, string> = {
 /** 「使用1小时」类任务本期不实现自动执行，link 恒为 null（backend-design §4.2） */
 export const LINK_TOTAL_SECONDS = 3600
 
-/** 云智助手 Token 任务（网页固定下发两个任务） */
+/** 云智助手每日签到任务 */
 export const TOKEN_DAILY_TASK_ID = 3001
-export const TOKEN_WEEKLY_TASK_ID = 3002
 /** getTaskList 的 displayTypes 固定值（Token 中心口径） */
 export const TOKEN_TASK_DISPLAY_TYPE = 5
 
-/* ── 枚举取值（路由层 zod 校验用） ───────────────────────── */
+/* ── 日志筛选 ───────────────────────── */
 
 export const LOG_LEVELS = ['DEBUG', 'INFO', 'WARN', 'ERROR'] as const
 export const LOG_MODULES = ['账号', '保活', '积分', '调度', '系统'] as const
 
 /* ── 错误码 ───────────────────────────────────────────────── */
 
-/** 本工具错误码（api.md §1.2 ②），另含前端网络/超时统一使用的 -1 */
+/** 本地业务错误码 */
 export const ErrorCode = {
-  /** 前端专用：HTTP 500 / 网络异常 / 超时 */
-  Network: -1,
   AccountLimit: 10001,
   AccountNotFound: 10002,
   DesktopNotFound: 10003,
@@ -64,7 +57,6 @@ export const ErrorCode = {
 
 /** 默认用户可读文案（接口可覆盖） */
 export const ERROR_MESSAGES: Record<number, string> = {
-  [ErrorCode.Network]: '网络异常，请稍后重试',
   [ErrorCode.AccountLimit]: `最多 ${MAX_ACCOUNTS} 个账号，避免并发请求过密`,
   [ErrorCode.AccountNotFound]: '账号不存在，请刷新后重试',
   [ErrorCode.DesktopNotFound]: '云电脑不存在，请刷新后重试',
@@ -74,16 +66,3 @@ export const ERROR_MESSAGES: Record<number, string> = {
   [ErrorCode.TaskNotFound]: '任务不存在，请刷新后重试',
   [ErrorCode.EaichatUnavailable]: '云智助手会话不可用，无感保活暂不可用',
 }
-
-/* ── 超时预算（frontend-design §3.2） ─────────────────────── */
-
-export const TIMEOUT_MS = {
-  /** 4.2–4.5：双平台登录同步阻塞，后端 30s + 5s 余量 */
-  accountOp: 35_000,
-  /** 4.8 / 4.9：上游 prevent-power-strategy 实测 <1s */
-  keepalive: 15_000,
-  /** 4.1 / 4.7 / 4.10 / 4.13：列表拉取 */
-  list: 15_000,
-  /** 4.6 / 4.11 / 4.12 / 4.14：轻量写 */
-  light: 10_000,
-} as const

@@ -1,23 +1,4 @@
 {
-  "compilerOptions": {
-    "target": "ESNext",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "strict": true,
-    "skipLibCheck": true,
-    "lib": [
-      "ESNext",
-      "DOM"
-    ],
-    "types": [
-      "vite/client",
-      "node"
-    ],
-    "jsx": "react-jsx",
-    "jsxImportSource": "hono/jsx"
-  },
-  "include": [
-    "**/*.ts",
-    "**/*.tsx"
-  ]
+  "extends": "./desktop/tsconfig.json",
+  "include": ["desktop/**/*.ts", "desktop/**/*.tsx", "shared/**/*.ts", "core/**/*.ts", "store/**/*.ts", "upstream/**/*.ts", "demo/**/*.ts"]
 }

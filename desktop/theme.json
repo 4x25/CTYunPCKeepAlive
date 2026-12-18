@@ -1,0 +1,16 @@
+{
+  "cssVars": {
+    "light": {
+      "base-100": "#ffffff", "base-200": "#f4f7fb", "base-300": "#e1e7f0",
+      "base-content": "#172640", "subtle": "#5e7089", "muted-foreground": "#71839c",
+      "primary": "#315fd9", "primary-content": "#ffffff", "selected": "#eaf0ff",
+      "success": "#07845f", "warning": "#ae6505", "error": "#c3374a", "track": "#bfcbda"
+    },
+    "dark": {
+      "base-100": "#192335", "base-200": "#101929", "base-300": "#2c3b51",
+      "base-content": "#e8eef9", "subtle": "#aabbd4", "muted-foreground": "#95a7bf",
+      "primary": "#91b2ff", "primary-content": "#0d214c", "selected": "#273c63",
+      "success": "#55dbac", "warning": "#f6c067", "error": "#ff8897", "track": "#52627b"
+    }
+  }
+}

@@ -1,4 +1,3 @@
-/* 用官方 ESM 构建：dayjs 主包是纯 CJS，Vite dev SSR 的 CJS 互操作会让 default 导入变 undefined */
 import dayjs from 'dayjs/esm'
 
 /** 当前时刻 "YYYY-MM-DD HH:mm:ss"（日志时间戳口径） */

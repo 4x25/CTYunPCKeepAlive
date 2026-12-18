@@ -1,0 +1,37 @@
+{
+  "name": "CTYunPCKeepAlive",
+  "id": "io.github.x4x25.ctyunpckeepalive",
+  "version": "2.0.0",
+  "entry": "desktop/App.tsx",
+  "icon": "desktop/icon.png",
+  "singleInstance": true,
+  "capabilities": {
+    "application": true,
+    "picker": true,
+    "homeDir": true,
+    "fs": {
+      "read": ["${homeDir}", "${dataDir}"],
+      "write": ["${homeDir}", "${dataDir}"]
+    },
+    "network": {
+      "http": [
+        { "host": "desk.ctyun.cn", "schemes": ["https"] },
+        { "host": "gzgz3b-deskmgr.ctyun.cn", "schemes": ["https"], "port": 8810 },
+        { "host": "sxxa4-deskmgr.ctyun.cn", "schemes": ["https"], "port": 8810 },
+        { "host": "gdgz5b-deskmgr.ctyun.cn", "schemes": ["https"], "port": 8810 },
+        { "host": "sh7c-deskmgr.ctyun.cn", "schemes": ["https"], "port": 8810 },
+        { "host": "eaichat.ctyun.cn", "schemes": ["https"] },
+        { "host": "gwyilian.ctyun.cn", "schemes": ["https"] }
+      ]
+    },
+    "windows": { "kinds": ["normal"], "max": 1 },
+    "openUrl": { "schemes": ["https"] },
+    "process": { "env": ["CTYUN_PC_KEEPALIVE_HOME"] }
+  },
+  "theme": "desktop/theme.json",
+  "window": {
+    "title": "天翼云电脑保活助手",
+    "defaultSize": { "width": 1160, "height": 780 },
+    "minSize": { "width": 1000, "height": 620 }
+  }
+}

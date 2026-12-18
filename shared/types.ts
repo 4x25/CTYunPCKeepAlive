@@ -1,10 +1,4 @@
-/**
- * 前后端共享契约类型（与 docs/api.md §2 / §4 一一对应）。
- *
- * 命名原则：字段名一律照抄 api.md，不自造；所有接口响应的 `data`
- * 都在这份文件里命名导出，前端 api.ts 与后端 routes 共用同一份定义。
- */
-
+/** 账号、实例、任务与日志的领域类型。 */
 /* ── 枚举取值 ─────────────────────────────────────────────── */
 
 /** 账号状态点：正常 / 登录失败 / 需人工处理 / 登录中 */
@@ -27,9 +21,9 @@ export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR'
 /** 日志模块归属 */
 export type LogModule = '账号' | '保活' | '积分' | '调度' | '系统'
 
-/* ── 数据模型（api.md §2） ────────────────────────────────── */
+/* ── 数据模型 ────────────────────────────────── */
 
-/** 账号级警示条（api.md §2.1） */
+/** 账号级警示条 */
 export interface Banner {
   tone: BannerTone
   act: BannerAction
@@ -50,7 +44,7 @@ export interface PointTypeTotal {
   points: number
 }
 
-/** 积分概览（api.md §2.3） */
+/** 积分概览 */
 export interface PointsSummary {
   /** 已按 pointType 分组累加、过滤即将过期积分 */
   pointsList: PointTypeTotal[]
@@ -64,7 +58,7 @@ export interface TaskReward {
   value: number
 }
 
-/** 积分任务（api.md §2.4） */
+/** 积分任务 */
 export interface PointTask {
   taskDefId: number
   taskDefName: string
@@ -124,9 +118,9 @@ export interface TokenTask {
   busy: boolean
 }
 
-/** 云电脑实例（api.md §2.2） */
+/** 云电脑实例 */
 export interface PcInstance {
-  /** 上游 desktopId；前端操作寻址用 */
+  /** 用于确定操作目标的实例 ID */
   desktopId: string
   desktopName: string
   osType: string
@@ -145,16 +139,14 @@ export interface PcInstance {
   expireDate: number | null
 }
 
-/** 账号（api.md §2.1） */
+/** 账号 */
 export interface Account {
   /** 登录响应 userId，账号唯一标识（去重只认它） */
   userId: number
-  /** 用户填的备注名；未填写时后端自动回填 userName / nickName */
+  /** 用户备注，留空时从 userName 或 nickName 回填。 */
   alias: string
   /** 本次登录使用的完整账号 */
   userAccount: string
-  /** 明文密码（本地单用户工具，用于修正凭据弹窗回填） */
-  password: string
   dot: DotTone
   /** 保活间隔（分钟，1–59） */
   interval: number
@@ -177,9 +169,9 @@ export interface Account {
   tokenTasks: TokenTask[]
 }
 
-/** 日志（api.md §2.5） */
+/** 日志 */
 export interface LogEntry {
-  /** 进程内全局单调递增序号（新条目更大；进程重启后归零，纪元由 /state 的 bootId 标识） */
+  /** 进程内全局单调递增序号 */
   seq: number
   /** "YYYY-MM-DD HH:mm:ss" */
   t: string
@@ -188,22 +180,14 @@ export interface LogEntry {
   msg: string
 }
 
-/* ── 通用信封（api.md §1.1） ──────────────────────────────── */
-
-export interface ApiEnvelope<T> {
-  code: number
-  msg: string
-  data: T
-}
-
-/* ── 请求体 ───────────────────────────────────────────────── */
+/* ── 操作参数 ───────────────────────────────────────────────── */
 
 export interface CredentialsBody {
   /** 手机号 / 邮箱 / 账号 */
   userAccount: string
-  /** 明文，仅此一次传输 */
+  /** 仅用于登录和本地配置 */
   password: string
-  /** 可选备注名；留空则后端自动回填 userName */
+  /** 可选备注名 */
   alias?: string
 }
 
@@ -220,35 +204,22 @@ export interface LogQuery {
   mod?: LogModule
   kw?: string
   includeSys?: boolean
-  sinceSeq?: number
   limit?: number
 }
 
-/* ── 各接口响应 data ──────────────────────────────────────── */
+/* ── 操作结果 ──────────────────────────────────────── */
 
-/** 4.1 GET /api/state */
 export interface StateSnapshot {
-  /** 服务端毫秒时间，前端校准本地时钟 */
-  serverTime: number
-  /**
-   * 进程纪元：每次后端启动生成一次，进程内恒定。
-   * 变化 = 服务端已重启：`revision`/日志 `seq` 从 0 重新计数，
-   * 前端必须先重置本地水位与日志缓存，再应用新快照。
-   */
-  bootId: string
-  /** 账号内存态单调递增版本号（进程内单调；跨进程由 bootId 标识） */
+  /** 本次运行的状态版本 */
   revision: number
   maxAccounts: number
   /** 最近一次云电脑列表成功刷新时间（"HH:mm"，契约不接受 null） */
   refreshedAt: string
   accounts: Account[]
-  /** 无账号归属的系统日志 */
-  syslogs: LogEntry[]
 }
 
-/** 4.2 POST /api/accounts（4.3 共用，replacedAlias 恒为 null） */
 export interface AddAccountResult {
-  /** 写操作响应携带，供前端乱序防护 */
+  /** 操作完成时的版本 */
   revision: number
   account: Account
   /** 因 userId 相同被顶替移除的账号标识；null = 无顶替 */
@@ -259,29 +230,24 @@ export interface AddAccountResult {
 
 export type UpdateCredentialsResult = AddAccountResult
 
-/** 4.4 POST /api/accounts/:userId/relogin */
 export interface ReloginResult {
   revision: number
   account: Account
 }
 
-/** 4.5 DELETE /api/accounts/:userId */
 export type DeleteAccountResult = null
 
-/** 4.6 PATCH /api/accounts/:userId/settings */
 export interface PatchSettingsResult {
   revision: number
   account: Account
 }
 
-/** 4.7 GET /api/accounts/:userId/desktops */
 export interface DesktopsResult {
   /** "HH:mm" */
   refreshedAt: string
   pcs: PcInstance[]
 }
 
-/** 4.8 POST /api/accounts/:userId/desktops/:desktopId/keepalive */
 export interface KeepaliveResult {
   revision: number
   desktopId: string
@@ -295,7 +261,6 @@ export interface KeepaliveResult {
   left: number | null
 }
 
-/** 4.9 PATCH /api/accounts/:userId/desktops/:desktopId */
 export interface SetDesktopAutoResult {
   revision: number
   desktopId: string
@@ -303,42 +268,36 @@ export interface SetDesktopAutoResult {
   left: number | null
 }
 
-/** 4.10 GET /api/accounts/:userId/points */
 export interface PointsResult {
   points: PointsSummary
   tasks: PointTask[]
   updatedDate: number
 }
 
-/** 4.11 POST /api/accounts/:userId/points/tasks/:taskDefId/run */
 export interface RunTaskResult {
   revision: number
   taskDefId: number
   busy: boolean
 }
 
-/** 4.12 PATCH /api/accounts/:userId/points/tasks/:taskDefId */
 export interface SetTaskAutoResult {
   revision: number
   taskDefId: number
   auto: boolean
 }
 
-/** 4.15 GET /api/accounts/:userId/token */
 export interface TokenResult {
   token: TokenSummary
   tasks: TokenTask[]
   updatedDate: number
 }
 
-/** 4.17 PATCH /api/accounts/:userId/token/tasks/:taskDefId */
 export interface SetTokenTaskAutoResult {
   revision: number
   taskDefId: number
   auto: boolean
 }
 
-/** 4.16 POST /api/accounts/:userId/token/tasks/:taskDefId/checkin */
 export interface CheckinTokenTaskResult {
   revision: number
   taskDefId: number
@@ -350,7 +309,6 @@ export interface CheckinTokenTaskResult {
   updatedDate: number
 }
 
-/** 4.13 GET /api/logs */
 export interface LogsResult {
   /** 当前筛选口径下的总条数（未截断） */
   total: number
@@ -358,5 +316,4 @@ export interface LogsResult {
   rows: LogEntry[]
 }
 
-/** 4.14 DELETE /api/logs */
 export type LogsClearResult = null
