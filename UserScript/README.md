@@ -191,7 +191,13 @@ HTTP 适配与响应解析分别位于 `src/utils/assistant-http.ts` 和 `src/ut
 
 ## 发布
 
-发布由仓库根目录的 GitHub Actions workflow 自动化完成：
+### 开发版
+
+每次推送到 `dev/` 开头的分支（包括 `dev/feature/test` 等多级分支），[Dev UserScript](../.github/workflows/dev-userscript.yml) 都会构建用户脚本。所有开发分支共用 `dist` 分支根目录的 `user-script.dev.user.js`，产物内容相同时跳过提交。开发版保留构建产物中的版本号和正式版更新地址。
+
+### 正式版
+
+正式版由 [Release](../.github/workflows/release.yml) 工作流自动发布：
 
 1. 更新 `UserScript/package.json` 中的 version（日期格式，如 `2026.08.09`）。
 2. 按 Electron 版本打 tag（如 `v1.3.1`）并推送：

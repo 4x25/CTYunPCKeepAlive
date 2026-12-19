@@ -21,6 +21,9 @@ jobs:
   userscript:
     name: Build & publish UserScript
     runs-on: ubuntu-latest
+    concurrency:
+      group: userscript-dist
+      queue: max
     outputs:
       script_version: ${{ steps.version.outputs.script_version }}
       tag: ${{ steps.meta.outputs.tag }}

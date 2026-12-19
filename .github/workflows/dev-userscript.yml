@@ -1,0 +1,54 @@
+name: Dev UserScript
+
+on:
+  push:
+    branches:
+      - "dev/**"
+
+permissions:
+  contents: write
+
+jobs:
+  userscript:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    # 与正式版共用发布队列，连续推送时保留待构建的任务。
+    concurrency:
+      group: userscript-dist
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Build UserScript
+        working-directory: UserScript
+        run: |
+          npm install
+          npm run build
+
+      - name: Checkout dist
+        uses: actions/checkout@v7
+        with:
+          ref: dist
+          path: dist
+
+      - name: Publish dev UserScript
+        working-directory: dist
+        run: |
+          test -s ../UserScript/dist/user-script.user.js
+          cp ../UserScript/dist/user-script.user.js user-script.dev.user.js
+          git add -- user-script.dev.user.js
+          if git diff --cached --quiet; then
+            echo "user-script.dev.user.js 无变化，跳过提交"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(userscript): publish dev build from ${GITHUB_REF_NAME} (${GITHUB_SHA::7})"
+          git push origin HEAD:refs/heads/dist
