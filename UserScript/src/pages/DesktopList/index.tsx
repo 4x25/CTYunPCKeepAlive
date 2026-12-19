@@ -292,7 +292,7 @@ const DesktopList: FC<{}> = ({}) => {
           className="workbench-tab-timer"
           type="circle"
           percent={countdownPercent}
-          size={18}
+          styles={{ body: { display: "flex", width: "100%", height: "100%" } }}
           strokeWidth={9}
           showInfo={false}
           status={countdownRunning ? "active" : "normal"}
