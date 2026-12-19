@@ -1,11 +1,13 @@
 import { abortable, AssistantHttpError, readAssistantResponse } from "./assistant-response";
-import { ASSISTANT_ORIGIN } from "./assistant-auth";
+import { ASSISTANT_ORIGIN, TOKEN_TASKS_PATH } from "./assistant-auth";
 import { upstreamMessage } from "./errors";
 import { loadAssistantModule } from "./assistant-runtime";
 
 const CHAT_PATH = "/ai/portal/v3/openai/chat/completions";
+const TASK_GATEWAY_WAIT_MS = 5_000;
 type AnyFunction = (...args: any[]) => any;
 interface AssistantRuntime {
+  loadedAt: number;
   authorization: () => string;
   sign: (input: {
     headers: Record<string, string>;
@@ -42,6 +44,7 @@ async function getRuntime(win: Window): Promise<AssistantRuntime | undefined> {
       (value): value is AnyFunction => typeof value === "function" && matches(value as AnyFunction),
     ), "助手 HTTP 协议函数不兼容");
   const result: AssistantRuntime = {
+    loadedAt: Date.now(),
     authorization: findFunction(auth, (fn) => fn.length === 0 && source(fn).includes("ylauon") && source(fn).includes("Bearer")) as AssistantRuntime["authorization"],
     sign: findFunction(signing, (fn) => source(fn).includes("YL-Main-Version") && source(fn).includes("YL-Product-Id")) as AssistantRuntime["sign"],
     url: findFunction(signing, (fn) => source(fn).includes("/ai/portal/v") &&
@@ -145,10 +148,34 @@ export async function sendAssistantMessage(
   }
 }
 
-/**
- * 在助手 iframe 内发起带登录态和签名的只读 JSON 请求。
- * Token 中心（#/aitoken）与助手共用同一套 webpack 运行时和接口签名。
- */
+function jsonAuthorization(runtime: AssistantRuntime): string {
+  try {
+    return runtime.authorization();
+  } catch {
+    throw new AssistantHttpError("configuration", "助手登录状态读取失败");
+  }
+}
+
+function resolveJsonUrl(runtime: AssistantRuntime, path: string, params: Record<string, unknown> = {}): URL {
+  let url: URL;
+  try {
+    url = new URL(runtime.url(`${ASSISTANT_ORIGIN}${path}`));
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
+    }
+  } catch {
+    throw new AssistantHttpError("configuration", "助手接口地址不可用");
+  }
+  if (
+    url.origin !== ASSISTANT_ORIGIN || url.username || url.password ||
+    !url.pathname.startsWith("/ai/portal/")
+  ) {
+    throw new AssistantHttpError("configuration", "助手接口地址不匹配");
+  }
+  return url;
+}
+
+/** 在助手 iframe 内复用官方运行时发起 Token 中心请求。 */
 export async function requestAssistantJson(
   win: Window,
   path: string,
@@ -165,13 +192,27 @@ export async function requestAssistantJson(
     if (error instanceof AssistantHttpError) throw error;
     throw new AssistantHttpError("configuration", "助手接口 SDK 初始化失败");
   }
-  let authorization: string;
-  try {
-    authorization = runtime.authorization();
-  } catch {
-    throw new AssistantHttpError("configuration", "助手登录状态读取失败");
-  }
+
+  const deadline = Date.now() + (options.timeoutMs ?? 15_000);
+  const authorization = jsonAuthorization(runtime);
   if (!authorization) throw new AssistantHttpError("unauthorized", "助手登录凭证已失效", 401, true);
+
+  // 冷启动时登录态可能先于 wenc 网关恢复，此时普通地址能查用量，查任务却会返回 404。
+  // 只在 SDK 启动阶段等待官方地址转换，兼容始终使用普通网关的页面。
+  if (path === TOKEN_TASKS_PATH) {
+    const doc = win.document;
+    const until = Math.min(deadline, runtime.loadedAt + TASK_GATEWAY_WAIT_MS);
+    let waited = false;
+    while (Date.now() < until && resolveJsonUrl(runtime, path).pathname === path) {
+      waited = true;
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(100, until - Date.now())));
+      if (win.document !== doc) throw new AssistantHttpError("network", "助手页面已变化，请重试");
+      if (Date.now() >= deadline) throw new AssistantHttpError("timeout", "助手接口请求超时");
+    }
+    if (waited && jsonAuthorization(runtime) !== authorization) {
+      throw new AssistantHttpError("unauthorized", "助手登录状态已变化，请重新查询");
+    }
+  }
 
   const device = runtime.store.state.ipcRendererData || {};
   const tenant = runtime.store.state.userInfo?.userConfig?.currentTenantIdStr;
@@ -198,25 +239,12 @@ export async function requestAssistantJson(
     throw new AssistantHttpError("configuration", "助手接口签名失败");
   }
 
-  let url: URL;
-  try {
-    url = new URL(runtime.url(`${ASSISTANT_ORIGIN}${path}`));
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
-    }
-  } catch {
-    throw new AssistantHttpError("configuration", "助手接口地址不可用");
-  }
-  if (
-    url.origin !== ASSISTANT_ORIGIN || url.username || url.password ||
-    !url.pathname.startsWith("/ai/portal/")
-  ) {
-    throw new AssistantHttpError("configuration", "助手接口地址不匹配");
-  }
-
+  const url = resolveJsonUrl(runtime, path, params);
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) throw new AssistantHttpError("timeout", "助手接口请求超时");
   const iframeWindow = win as Window & typeof globalThis;
   const controller = new iframeWindow.AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
+  const timer = setTimeout(() => controller.abort(), remainingMs);
   try {
     let response: Response;
     try {

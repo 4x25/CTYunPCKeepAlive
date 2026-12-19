@@ -12,6 +12,8 @@ registerHooks({
 });
 const { isAssistantHttpReady, requestAssistantJson, sendAssistantMessage } = await import("../src/utils/assistant-http.ts");
 const { readAssistantIdentity } = await import("../src/utils/assistant-identity.ts");
+const { TOKEN_TASKS_PATH, TOKEN_USAGE_PATH } = await import("../src/utils/assistant-auth.ts");
+const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 function fixture() {
   const store = {
@@ -202,6 +204,99 @@ test("Token 中心 GET 请求带上参数与签名并解析 JSON", async () => {
     { displayTypes: 5 },
   );
   assert.deepEqual(result, { resultCode: 0, data: { code: 0, data: [{ taskDefId: 3001 }] } });
+});
+
+function coldGatewayFixture() {
+  const result = esmFixture();
+  const { win } = result;
+  result.ready = false;
+  result.account = "first";
+  result.requests = [];
+  const load = result.load;
+  result.load = async () => ({
+    ...(await load()),
+    getter() { void "ylauon"; return `Bearer fixture-${result.account}`; },
+    url(value) {
+      return result.ready ? value.replace("/ai/portal/v", "/ai/portal/wenc/v") : value;
+    },
+  });
+  win.fetch = async (url) => {
+    result.requests.push(url);
+    if (url.includes("getTaskList") && !url.includes("/wenc/") && !result.plainGateway) {
+      return new Response(null, { status: 404 });
+    }
+    return Response.json({ resultCode: 0, data: { code: 0, data: [{ taskDefId: 3001 }] } });
+  };
+  return result;
+}
+
+test("冷启动时登录态先恢复，用量可读，任务列表等官方网关就绪后只发一次", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const fixture = coldGatewayFixture();
+  assert.equal(await isAssistantHttpReady(fixture.win), true);
+  const usage = requestAssistantJson(fixture.win, TOKEN_USAGE_PATH);
+  const tasks = requestAssistantJson(fixture.win, TOKEN_TASKS_PATH, { displayTypes: 5 });
+  await usage;
+  await flush();
+  assert.deepEqual(fixture.requests, [`https://eaichat.ctyun.cn${TOKEN_USAGE_PATH}`]);
+  fixture.ready = true;
+  t.mock.timers.tick(500);
+  assert.equal((await tasks).data.data.length, 1);
+  assert.deepEqual(fixture.requests.slice(1), [
+    "https://eaichat.ctyun.cn/ai/portal/wenc/v1/cp/mgr/api/openApi/marketing/api/userPoints/getTaskList?displayTypes=5",
+  ]);
+});
+
+test("普通网关只在 SDK 启动时等待，后续列表请求直接使用官方地址", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const fixture = coldGatewayFixture();
+  fixture.plainGateway = true;
+  const first = requestAssistantJson(fixture.win, TOKEN_TASKS_PATH);
+  await flush();
+  t.mock.timers.tick(5_000);
+  await first;
+  await requestAssistantJson(fixture.win, TOKEN_TASKS_PATH);
+  assert.deepEqual(fixture.requests, Array(2).fill(`https://eaichat.ctyun.cn${TOKEN_TASKS_PATH}`));
+});
+
+test("等待网关计入请求超时，超时或换页后不再发送任务请求", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const fixture = coldGatewayFixture();
+  await assert.rejects(
+    requestAssistantJson(fixture.win, TOKEN_USAGE_PATH, {}, { timeoutMs: 0 }),
+    (error) => error.kind === "timeout",
+  );
+  const timeout = assert.rejects(
+    requestAssistantJson(fixture.win, TOKEN_TASKS_PATH, {}, { timeoutMs: 50 }),
+    (error) => error.kind === "timeout" && !error.retryableAuth,
+  );
+  await flush();
+  t.mock.timers.tick(50);
+  await timeout;
+
+  const changed = assert.rejects(requestAssistantJson(fixture.win, TOKEN_TASKS_PATH), /页面已变化/);
+  await flush();
+  fixture.win.document = { ...fixture.win.document };
+  fixture.ready = true;
+  t.mock.timers.tick(500);
+  await changed;
+  assert.equal(fixture.requests.length, 0);
+});
+
+test("等待网关期间助手同页切换账号会中止查询，保留新登录态", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const fixture = coldGatewayFixture();
+  const changed = assert.rejects(
+    requestAssistantJson(fixture.win, TOKEN_TASKS_PATH),
+    (error) => error.kind === "unauthorized" && !error.retryableAuth,
+  );
+  await flush();
+  fixture.account = "second";
+  fixture.ready = true;
+  t.mock.timers.tick(500);
+  await changed;
+  assert.equal(fixture.requests.length, 0);
+  assert.equal((await requestAssistantJson(fixture.win, TOKEN_TASKS_PATH)).data.data.length, 1);
 });
 
 test("助手 JSON 接口拒绝非助手路径、业务失败与非法地址", async () => {
