@@ -4,6 +4,7 @@ type AnyFunction = (...args: any[]) => any;
 
 export interface AssistantIdentity {
   tenantIds: string[];
+  userId?: string;
 }
 
 /**
@@ -28,18 +29,24 @@ export async function readAssistantIdentity(win: Window): Promise<AssistantIdent
     throw new Error("助手账号信息读取失败");
   }
   if (!Array.isArray(tenants)) throw new Error("助手账号信息格式不兼容");
+  const users = new Set<string>();
   const tenantIds = tenants.flatMap((item) => {
     if (!item || typeof item !== "object") return [];
-    const id = (item as Record<string, unknown>).tenantIdStr ?? (item as Record<string, unknown>).tenantId;
+    const row = item as Record<string, unknown>;
+    const id = row.tenantIdStr ?? row.tenantId;
+    const userId = row.userIdStr ?? row.userId;
+    if ((typeof userId === "string" && userId.trim()) || Number.isSafeInteger(userId)) users.add(String(userId));
     return typeof id === "string" || typeof id === "number" ? [String(id)] : [];
   });
-  return { tenantIds };
+  if (users.size > 1) throw new Error("云智助手账号标识不一致");
+  return users.size ? { tenantIds, userId: [...users][0] } : { tenantIds };
 }
 
 export function assertAssistantIdentity(identity: AssistantIdentity): void {
-  const tenantId = JSON.parse(localStorage.getItem("authData") || "null")?.tenantId;
+  const { tenantId, userId } = JSON.parse(localStorage.getItem("authData") || "null") ?? {};
   const current = typeof tenantId === "string" || typeof tenantId === "number" ? String(tenantId) : "";
-  if (!current || !identity.tenantIds.includes(current)) {
+  if (!current || !identity.tenantIds.includes(current) ||
+    (identity.userId && (userId == null || String(userId) !== identity.userId))) {
     throw new Error("云智助手登录账号与当前天翼云电脑账号不一致，请使用当前账号登录");
   }
 }

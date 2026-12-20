@@ -28,7 +28,7 @@ registerHooks({
           export const requestAssistantJson = (...args) => globalThis.__browserJson(...args);`,
         "./assistant-identity": `export const readAssistantIdentity = async (win) => {
           win.identityReads = (win.identityReads || 0) + 1;
-          return win.readIdentity ? win.readIdentity() : { tenantIds: win.tenantIds };
+          return win.readIdentity ? win.readIdentity() : { tenantIds: win.tenantIds, userId: "user-a" };
         };`,
       };
       if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
@@ -43,8 +43,9 @@ registerHooks({
 const {
   doMission4, ensureAssistantSession, handleAssistantMessage, requestAssistantFrameJson,
   cancelManualAssistantLogin, releaseAssistantFrame,
-  checkAssistantLogin, refreshAssistantFrame,
+  checkAssistantLogin, refreshAssistantFrame, invalidateAssistantAccount,
 } = await import("../src/utils/assistant.ts");
+const { fetchTokenSnapshot } = await import("../src/utils/token-api.ts");
 const { installAssistantReceiver } = await import("../src/utils/assistant-bridge.ts");
 const { AssistantHttpError } = await import("../src/utils/assistant-response.ts");
 const { default: useAssistant } = await import("../src/hooks/useAssistant.ts");
@@ -170,9 +171,103 @@ test("模型一直未就绪时到期结束，对话没有发送也不触发重�
   assert.equal(fixture.frame.inert, false);
 });
 
-test("浏览器账号重绑会退出旧会话，并复用官方 login-success 回跳", async () => {
+test("同账号已有会话在重绑前先核验身份，不退出或提交密码", async () => {
   localStorage.removeItem(bindingKey);
-  await ensureAssistantSession();
+  await ensureAssistantSession({ silent: true });
+  assert.equal(fixture.child.identityReads, 1);
+  assert.equal(fixture.loginClicks, 0);
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+  assert.ok(!fixture.sent.some((item) => ["clearSession", "submitLogin"].includes(item.data.request.action)));
+});
+
+test("刷新后即使存在本地绑定，也要核验新页面的账号，同页检查可复用核验结果", async () => {
+  await ensureAssistantSession({ silent: true });
+  await ensureAssistantSession({ silent: true });
+  assert.equal(fixture.child.identityReads, 1);
+  fixture.navigate("https://eaichat.ctyun.cn/chat/#/aichat");
+  fixture.child.tenantIds = ["other"];
+  await assert.rejects(requestAssistantFrameJson("/ai/portal/v1/platform/cp/usage/summry"), /重新核验/);
+  await assert.rejects(ensureAssistantSession({ silent: true }), /同一账号/);
+  assert.equal(fixture.child.identityReads, 2);
+  assert.equal(localStorage.getItem(bindingKey), null);
+  assert.equal(useAssistant.getState().status, "manual");
+});
+
+test("无密码时通过官方统一认证直接回跳，校验身份后才绑定", async () => {
+  globalThis.__browserSaved = false;
+  globalThis.__browserRevision = undefined;
+  localStorage.removeItem(bindingKey);
+  fixture.navigate("https://eaichat.ctyun.cn/chat/#/login");
+  const login = ensureAssistantSession({ silent: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  fixture.loginSuccess();
+  await login;
+  assert.equal(fixture.child.identityReads, 1);
+  assert.equal(localStorage.getItem(bindingKey), "account:user-a");
+  assert.equal(useAssistant.getState().status, "ready");
+  assert.equal(useAssistant.getState().open, false);
+  assert.ok(!fixture.sent.some((item) => item.data.request.action === "submitLogin"));
+});
+
+test("未绑定的助手账号与主站不匹配时，后台检查拒绝复用且不自动清除会话", async () => {
+  localStorage.removeItem(bindingKey);
+  fixture.child.tenantIds = ["other"];
+  await assert.rejects(ensureAssistantSession({ silent: true }), /同一账号/);
+  assert.equal(useAssistant.getState().status, "manual");
+  assert.equal(useAssistant.getState().open, false);
+  assert.equal(localStorage.getItem(bindingKey), null);
+  assert.ok(!fixture.sent.some((item) => ["clearSession", "submitLogin", "json"].includes(item.data.request.action)));
+});
+
+test("仅有相同租户时，新绑定需手动确认，用户标识明确不匹配时拒绝绑定", async () => {
+  localStorage.removeItem(bindingKey);
+  fixture.child.readIdentity = () => ({ tenantIds: ["tenant-a"], userId: "user-b" });
+  await assert.rejects(ensureAssistantSession({ silent: true }), /同一账号/);
+  fixture.child.readIdentity = () => ({ tenantIds: ["tenant-a"] });
+  await assert.rejects(ensureAssistantSession({ silent: true }), /核对助手账号/);
+  const operation = ensureAssistantSession({ manual: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(useAssistant.getState().open, true);
+  assert.equal(localStorage.getItem(bindingKey), null);
+  assert.equal(await checkAssistantLogin(), true);
+  await operation;
+  assert.equal(useAssistant.getState().open, false);
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+});
+
+test("统一登录回跳晚于后台检查结束时，恢复核验并更新状态", async () => {
+  globalThis.__browserSaved = false;
+  globalThis.__browserRevision = undefined;
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  await assert.rejects(ensureAssistantSession({ silent: true }), /统一登录需要确认/);
+  fixture.loginSuccess();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(useAssistant.getState().status, "ready");
+  assert.equal(localStorage.getItem(bindingKey), "account:user-a");
+  assert.equal(fixture.loginClicks, 0);
+});
+
+test("无已存密码时仍检查官方入口，需要操作才提示，点击登录可继续", async () => {
+  globalThis.__browserSaved = false;
+  globalThis.__browserRevision = undefined;
+  fixture.navigate("https://eaichat.ctyun.cn/chat/#/login");
+  await assert.rejects(ensureAssistantSession({ silent: true }), /统一登录需要确认/);
+  assert.equal(fixture.loginClicks, 1);
+  assert.equal(useAssistant.getState().status, "manual");
+  assert.equal(useAssistant.getState().open, false);
+  assert.equal(fixture.frame.inert, false);
+  const operation = ensureAssistantSession({ manual: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(useAssistant.getState().open, true);
+  fixture.loginSuccess();
+  await operation;
+  assert.equal(useAssistant.getState().status, "ready");
+  assert.equal(useAssistant.getState().open, false);
+});
+
+test("明确失效时退出旧会话，并复用官方 login-success 回跳", async () => {
+  localStorage.removeItem(bindingKey);
+  await ensureAssistantSession({ forceReset: true });
   assert.equal(fixture.loginClicks, 1);
   assert.equal(localStorage.getItem(bindingKey), "account-a");
   assert.equal(useAssistant.getState().open, false);
@@ -482,4 +577,47 @@ test("Token 请求期间切换账号后，旧账号的鉴权回执不能触发�
   globalThis.__browserRevision = "account-b";
   rejectRequest(new AssistantHttpError("unauthorized", "fixture auth", 401, true));
   await assert.rejects(operation, /账号已变化/);
+});
+
+test("Token 用量先返回 401、任务列表后结束，聚合完成不能让新账号退出", async () => {
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  globalThis.__browserJson = async (_win, path) => {
+    if (path.includes("usage")) throw new AssistantHttpError("unauthorized", "fixture auth", 401, true);
+    started.resolve();
+    return pending.promise;
+  };
+  const load = fetchTokenSnapshot({ silent: true });
+  await started.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  globalThis.__browserRevision = "account-b";
+  invalidateAssistantAccount();
+  await ensureAssistantSession();
+  pending.resolve({ data: { code: 0, data: [] } });
+  await assert.rejects(load, /账号已变化/);
+  assert.ok(!fixture.sent.some((item) => item.data.request.action === "clearSession"));
+  assert.equal(localStorage.getItem(bindingKey), "account-b");
+  assert.equal(useAssistant.getState().status, "ready");
+});
+
+test("旧账号的对话未完成时切换账号，迟到的失败只结束旧任务", async () => {
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  globalThis.__browserChat = async () => { started.resolve(); return pending.promise; };
+  const mission = doMission4();
+  await started.promise;
+  globalThis.__browserRevision = "account-b";
+  invalidateAssistantAccount();
+  await ensureAssistantSession();
+  pending.reject(new AssistantHttpError("timeout", "结果未确认"));
+  await assert.rejects(mission, /账号已变化/);
+  assert.equal(useAssistant.getState().status, "ready");
+  assert.equal(localStorage.getItem(bindingKey), "account-b");
+});
+
+test("普通检查期间收到两次强制重登请求，仍复位一次", async () => {
+  await Promise.all([ensureAssistantSession(), ensureAssistantSession({ forceReset: true }),
+    ensureAssistantSession({ forceReset: true })]);
+  assert.equal(fixture.sent.filter((item) => item.data.request.action === "clearSession").length, 1);
+  assert.equal(fixture.loginClicks, 1);
 });

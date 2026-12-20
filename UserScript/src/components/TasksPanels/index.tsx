@@ -33,6 +33,7 @@ import {
 } from "../../utils/task-automation";
 import type { TasksDashboardState } from "../../hooks/useTasksDashboard";
 import type { TaskAutomationControls } from "../../hooks/useTaskAutomation";
+import useAssistant from "../../hooks/useAssistant";
 import { hasOfficialDialog, openOfficialDialog } from "../../utils/ctyun-sdk";
 import "./index.less";
 
@@ -249,6 +250,20 @@ export const TokenPanel: FC<{
   state: TasksDashboardState;
   automation: TaskAutomationControls;
 }> = ({ state, automation }) => {
+  const status = useAssistant((assistant) => assistant.status);
+  const message = useAssistant((assistant) => assistant.message);
+  const waiting = state.mainStatus === "waiting";
+  const signedOut = state.mainStatus === "signed-out";
+  const manual = status === "manual";
+  const checking = status === "checking" || status === "logging-in";
+  const progress = waiting ? "正在确认天翼云电脑登录状态…"
+    : status === "checking" ? "正在检查云智助手登录状态…"
+    : status === "logging-in" ? "正在登录云智助手…"
+    : status === "idle" ? "正在初始化云智助手…" : "正在加载 Token 数据…";
+  const notice = signedOut ? "主站登录已失效，请重新登录天翼云电脑"
+    : waiting || checking ? null
+    : manual ? message || "请手动完成云智助手登录"
+    : state.tokenError || (status === "error" ? message : null);
   const loaded = state.token.updatedDate > 0;
   const usageAvailable = state.token.usageAvailable !== false;
   const ratioPercent = Math.round(tokenUsageRatio(state.token.token) * 100);
@@ -257,29 +272,30 @@ export const TokenPanel: FC<{
     <div className="tasks-panel">
       <PanelToolbar updatedDate={state.token.updatedDate} />
 
-      {state.tokenError && (
+      {notice && (
         <Alert
           className="dashboard-alert"
-          type="warning"
+          type={manual && !signedOut ? "info" : "warning"}
           showIcon
-          title={state.tokenError}
-          action={(
-            <Button size="small" disabled={state.tokenLoading} onClick={() => void state.loginAssistant()}>
-              登录云智助手
+          title={notice}
+          action={!signedOut && (
+            <Button
+              size="small"
+              disabled={state.tokenLoading}
+              onClick={() => manual ? void state.loginAssistant() : void state.refreshToken()}
+            >
+              {manual ? "登录云智助手" : "重试"}
             </Button>
           )}
         />
       )}
 
       {!loaded ? (
-        state.tokenLoading ? (
-          <Spin spinning>
-            <div className="dashboard-task-empty">正在加载 Token 数据…</div>
-          </Spin>
-        ) : (
-          <div className="dashboard-task-empty">
-            {state.tokenError ? "点右上角刷新按钮重试" : "点右上角刷新按钮加载 Token 数据"}
-          </div>
+        !notice && (
+          <Flex className="dashboard-task-empty" role="status" align="center" justify="center" gap={8}>
+            <Spin size="small" />
+            {progress}
+          </Flex>
         )
       ) : (
         <>

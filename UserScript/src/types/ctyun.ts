@@ -90,7 +90,14 @@ export interface ICTYunDesktop {
   }>;
 }
 
+interface AuthEvent {
+  on(listener: () => void): unknown;
+  off(listener: () => void): void;
+}
+
 export interface ICTYunAuth {
+  onLogin?: AuthEvent;
+  onLogout?: AuthEvent;
   /** 官方退出登录：清理会话、认证缓存并跳转登录页 */
   logout(options?: { quiet?: boolean }): Promise<void> | void;
 }

@@ -10,7 +10,7 @@ registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "./assistant") {
       return {
-        url: "data:text/javascript,export const ensureAssistantSession = async (options = {}) => { globalThis.__ensureCalls += 1; globalThis.__ensureOptions.push(options); }; export const invalidateAssistantSession = () => { globalThis.__invalidateCalls += 1; }; export const requestAssistantFrameJson = (path, params) => globalThis.__requestToken(undefined, path, params);",
+        url: "data:text/javascript,export const captureAssistantAccount = () => () => {}; export const ensureAssistantSession = async (options = {}) => { globalThis.__ensureCalls += 1; globalThis.__ensureOptions.push(options); }; export const invalidateAssistantSession = () => { globalThis.__invalidateCalls += 1; }; export const requestAssistantFrameJson = (path, params) => globalThis.__requestToken(undefined, path, params);",
         shortCircuit: true,
       };
     }
@@ -145,6 +145,16 @@ test("401 会先失效助手绑定，再重新登录并重试一次", async () =
   assert.equal(globalThis.__ensureOptions[1].forceReset, true);
   assert.equal(globalThis.__invalidateCalls, 1);
   assert.equal(state.calls, 4);
+});
+
+test("Token 页的后台检查及 401 重登都保持静默，用户刷新可以主动恢复初始化", async () => {
+  reset("auth");
+  await fetchTokenSnapshot({ silent: true });
+  assert.deepEqual(globalThis.__ensureOptions.map((options) => options.silent), [true, true]);
+  reset("ok");
+  await fetchTokenSnapshot({ silent: false, retryInitialization: true });
+  assert.equal(globalThis.__ensureOptions[0].silent, false);
+  assert.equal(globalThis.__ensureOptions[0].retryInitialization, true);
 });
 
 test("两侧都失败时不返回伪快照", async () => {

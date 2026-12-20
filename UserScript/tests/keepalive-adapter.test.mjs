@@ -58,7 +58,7 @@ after(() => {
 });
 
 const native = await import("../src/utils/nativeFunctions.ts");
-const { runKeepalive } = await import("../src/utils/index.ts");
+const { hookWindow, runKeepalive } = await import("../src/utils/index.ts");
 
 beforeEach((t) => {
   for (const level of ["debug", "info", "warn", "error"]) t.mock.method(console, level, () => {});
@@ -121,6 +121,33 @@ test("沙箱 window 与页面窗口不同时，原生函数仍绑定页面窗口
   t.mock.timers.tick(20);
   assert.equal(fired, 0);
   assert.deepEqual(await fetch.call({}, "/sandbox-fixture"), ["/sandbox-fixture"]);
+});
+
+test("主站路由变更成功后才通知登录检查，通知不转发路由参数", (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "screen");
+  Object.defineProperty(globalThis, "screen", { configurable: true, value: { width: 1280, height: 720 } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "screen", previous);
+    else delete globalThis.screen;
+  });
+  let hash = "#/login";
+  const history = {
+    pushState(_data, _title, path) { assert.equal(this, history); hash = path; },
+    replaceState(_data, _title, path) {
+      if (!path) throw new Error("invalid path");
+      hash = path;
+    },
+  };
+  const win = Object.assign(new EventTarget(), rawFunctions, { history, Object, localStorage: { setItem() {} } });
+  const events = [];
+  for (const type of ["pushstate", "replacestate"]) {
+    win.addEventListener(type, (event) => events.push([event.type, hash, event.detail]));
+  }
+  hookWindow(win);
+  history.pushState({}, "", "#/desktop-list");
+  history.replaceState({}, "", "#/login");
+  assert.throws(() => history.replaceState({}, "", null), /invalid path/);
+  assert.deepEqual(events, [["pushstate", "#/desktop-list", null], ["replacestate", "#/login", null]]);
 });
 
 test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与清理", async (t) => {

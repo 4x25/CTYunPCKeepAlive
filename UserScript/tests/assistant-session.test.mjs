@@ -214,7 +214,7 @@ test("CAS 退出必须等新 Document，旧登录页不能提前满足退出等�
       runtime.document = runtime.makeDocument();
     }
   };
-  const login = ensureAssistantSession();
+  const login = ensureAssistantSession({ forceReset: true });
   await started;
   await flush();
   assert.equal(runtime.loginClicks, 0);

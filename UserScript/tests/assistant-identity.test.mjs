@@ -61,3 +61,13 @@ test("租户不在助手账号列表中时拒绝；读取失败或格式异常�
   const invalid = fixture({});
   await assert.rejects(readAssistantIdentity(invalid), /格式不兼容/);
 });
+
+test("可获取用户标识时，主站和助手即使同租户也必须是同一用户", async () => {
+  localStorage.getItem = () => JSON.stringify({ userId: "user-a", tenantId: 100 });
+  const identity = await readAssistantIdentity(fixture([{ tenantId: 100, userIdStr: "user-a" }]));
+  assert.doesNotThrow(() => assertAssistantIdentity(identity));
+  assert.throws(() => assertAssistantIdentity({ ...identity, userId: "user-b" }), /不一致/);
+  await assert.rejects(readAssistantIdentity(fixture([
+    { tenantId: 100, userIdStr: "user-a" }, { tenantId: 200, userIdStr: "user-b" },
+  ])), /不一致/);
+});

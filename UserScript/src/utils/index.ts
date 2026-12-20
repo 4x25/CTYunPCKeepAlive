@@ -36,14 +36,14 @@ export function hookWindow(win = pageWindow) {
   const originalReplaceState = win.history.replaceState;
 
   win.history.pushState = function (...args) {
-    const event = new CustomEvent("pushstate", { detail: { args } });
-    win.dispatchEvent(event);
-    return originalPushState.apply(this, args);
+    const result = originalPushState.apply(this, args);
+    win.dispatchEvent(new CustomEvent("pushstate"));
+    return result;
   };
   win.history.replaceState = function (...args) {
-    const event = new CustomEvent("replacestate", { detail: { args } });
-    win.dispatchEvent(event);
-    return originalReplaceState.apply(this, args);
+    const result = originalReplaceState.apply(this, args);
+    win.dispatchEvent(new CustomEvent("replacestate"));
+    return result;
   };
 
   (

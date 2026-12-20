@@ -3,6 +3,7 @@
  * 通过常驻助手 iframe 的运行时完成登录态与签名。
  */
 import {
+  captureAssistantAccount,
   ensureAssistantSession,
   invalidateAssistantSession,
   requestAssistantFrameJson,
@@ -57,15 +58,28 @@ function isRetryableAuthError(error: unknown): error is AssistantHttpError {
 }
 
 /** 助手接口统一登录与 401 重登；只重试明确未被接收的鉴权失败。 */
-async function withAssistantRetry<T>(action: () => Promise<T>, retryInitialization = false): Promise<T> {
-  await ensureAssistantSession({ reportFailure: false, retryInitialization });
+interface SnapshotOptions {
+  retryInitialization?: boolean;
+  silent?: boolean;
+}
+
+async function withAssistantRetry<T>(action: () => Promise<T>, options: SnapshotOptions = {}): Promise<T> {
+  const checkAccount = captureAssistantAccount();
+  await ensureAssistantSession({ reportFailure: false, ...options });
+  checkAccount();
   try {
-    return await action();
+    const response = await action();
+    checkAccount();
+    return response;
   } catch (error) {
+    checkAccount();
     if (!isRetryableAuthError(error)) throw error;
     invalidateAssistantSession();
-    await ensureAssistantSession({ refresh: true, forceReset: true, reportFailure: false });
-    return action();
+    await ensureAssistantSession({ refresh: true, forceReset: true, reportFailure: false, silent: options.silent });
+    checkAccount();
+    const response = await action();
+    checkAccount();
+    return response;
   }
 }
 
@@ -191,8 +205,8 @@ export async function receiveTokenTask(taskDefId: number, progress: number): Pro
   logger.info("mission", "token.checkin.received", "Token 任务领取成功", { taskDefId });
 }
 
-export async function fetchTokenSnapshot(options: { retryInitialization?: boolean } = {}): Promise<TokenSnapshot> {
-  const bodies = await withAssistantRetry(readTokenBodies, options.retryInitialization);
+export async function fetchTokenSnapshot(options: SnapshotOptions = {}): Promise<TokenSnapshot> {
+  const bodies = await withAssistantRetry(readTokenBodies, options);
 
   const parsed = parseTokenBodies(bodies);
   const snapshot: TokenSnapshot = {
