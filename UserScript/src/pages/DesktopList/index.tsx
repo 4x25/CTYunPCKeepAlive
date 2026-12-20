@@ -263,6 +263,7 @@ const DesktopList: FC<{}> = ({}) => {
       }
       if (location.hash.startsWith("#/desktop-list")) {
         location.hash = "#/login?logout=true";
+        location.reload();
       }
       logger.info("app", "app.logout", "已退出天翼云电脑账号");
       message.success("已退出登录");
