@@ -10,7 +10,6 @@ registerHooks({
         "./assistant-http": `export const isAssistantHttpReady = (win) => win.httpReady;
           export const sendAssistantMessage = (...args) => globalThis.__bridgeChat(...args);
           export const requestAssistantJson = (...args) => globalThis.__bridgeJson(...args);`,
-        "./assistant-identity": "export const readAssistantIdentity = async (win) => ({ tenantIds: win.tenantIds });",
       };
       if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
     }
@@ -21,7 +20,7 @@ registerHooks({
   },
 });
 
-const { AssistantFrameClient, installAssistantReceiver } = await import("../src/utils/assistant-bridge.ts");
+const { ASSISTANT_CREDENTIAL_CHANNEL, AssistantFrameClient, installAssistantReceiver } = await import("../src/utils/assistant-bridge.ts");
 const { AssistantHttpError } = await import("../src/utils/assistant-response.ts");
 const originalWindow = globalThis.window;
 const cleanups = [];
@@ -40,7 +39,7 @@ function setup(url) {
   return Object.assign(fixture, { client });
 }
 
-test("跨域状态探测后使用精确 origin 和页面 ID 请求，复用助手接口和身份读取", async () => {
+test("跨域状态探测后使用精确 origin 和页面 ID 请求，复用助手接口", async () => {
   const fixture = setup();
   const state = await fixture.client.call({ action: "state" });
   assert.equal(state.chatReady, true);
@@ -51,7 +50,6 @@ test("跨域状态探测后使用精确 origin 和页面 ID 请求，复用助�
   };
   const path = "/ai/portal/v1/platform/cp/usage/summry";
   assert.deepEqual(await fixture.client.call({ action: "json", path, params: {} }), { path, params: {} });
-  assert.deepEqual(await fixture.client.call({ action: "identity" }), { tenantIds: ["tenant-a"] });
   assert.equal(fixture.sent[0].targetOrigin, "*");
   for (const entry of fixture.sent.slice(1)) {
     assert.equal(entry.targetOrigin, "https://eaichat.ctyun.cn");
@@ -83,6 +81,445 @@ test("统一登录页通过同一通道填表，凭据只发给登录 origin", a
   }), "submitted");
   assert.deepEqual(submitted, { username: "fixture-user", password: "fixture-password" });
   assert.equal(fixture.sent.at(-1).targetOrigin, "https://desk.ctyun.cn");
+});
+
+test("官方密码提交先在登录页加密候选凭据，跨 iframe 消息不含明文", async () => {
+  const fixture = setup("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const state = await fixture.client.call({ action: "state" });
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  const challenge = "fixture-challenge";
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL,
+    type: "arm",
+    pageId: state.pageId,
+    challenge,
+    publicKey: btoa(String.fromCharCode(...new Uint8Array(publicKey))),
+  }, "https://desk.ctyun.cn");
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) =>
+    item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL && item.data.type === "ready"); attempt++) await flush();
+  assert.ok(fixture.replies.some((item) =>
+    item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL && item.data.type === "ready"));
+  const submissions = [];
+  fixture.onSubmit = (value) => submissions.push(value);
+  fixture.loginForm.button.form = {
+    checkValidity: () => Boolean(fixture.loginForm.username.value.trim() && fixture.loginForm.password.value),
+  };
+  fixture.loginForm.username.value = "";
+  fixture.loginForm.password.value = " assistant-password ";
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  for (let attempt = 0; attempt < 20 && submissions.length === 0; attempt++) await flush();
+  assert.deepEqual(submissions, []);
+  assert.equal(fixture.replies.some((item) =>
+    item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL && item.data.type === "candidate"), false);
+  fixture.loginForm.username.value = "assistant-user";
+  const childCrypto = fixture.child.crypto;
+  const nativeSubtle = childCrypto.subtle;
+  let rejectNextEncryption = true;
+  fixture.child.crypto = {
+    getRandomValues: childCrypto.getRandomValues.bind(childCrypto),
+    subtle: new Proxy(nativeSubtle, {
+      get(target, property) {
+        if (property === "encrypt") {
+          return (...args) => {
+            if (rejectNextEncryption) {
+              rejectNextEncryption = false;
+              return Promise.reject(new Error("fixture encryption failure"));
+            }
+            return target.encrypt(...args);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+  let typingWasPrevented = false;
+  fixture.child.document.emit("keydown", {
+    type: "keydown", key: "a", isTrusted: true, target: fixture.loginForm.username,
+    preventDefault() { typingWasPrevented = true; }, stopImmediatePropagation() {},
+  });
+  assert.equal(typingWasPrevented, false);
+  fixture.child.document.emit("keydown", {
+    type: "keydown", key: "Tab", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() { typingWasPrevented = true; }, stopImmediatePropagation() {},
+  });
+  assert.equal(typingWasPrevented, false);
+  assert.equal(submissions.length, 0);
+  const event = {
+    type: "keydown", key: "Enter", isTrusted: true, target: fixture.loginForm.password,
+    preventDefault() {}, stopImmediatePropagation() {},
+  };
+  fixture.child.document.emit("keydown", { ...event, isTrusted: false });
+  await flush();
+  assert.equal(fixture.replies.some((item) =>
+    item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL && item.data.type === "candidate"), false);
+  fixture.child.document.emit("keydown", event);
+  for (let attempt = 0; attempt < 100 && submissions.length < 1; attempt++) await flush();
+  assert.equal(submissions.length, 1);
+  assert.equal(rejectNextEncryption, false);
+  assert.equal(fixture.loginForm.username.readOnly, false);
+  assert.equal(fixture.loginForm.password.readOnly, false);
+  assert.equal(fixture.replies.some((item) =>
+    item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL && item.data.type === "candidate"), false);
+  fixture.loginError = true;
+  fixture.child.document.emit("keydown", event);
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) =>
+    item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL && item.data.type === "candidate"); attempt++) {
+    await flush();
+  }
+  const reply = fixture.replies.find((item) =>
+    item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL && item.data.type === "candidate");
+  assert.ok(reply);
+  assert.ok(Number.isSafeInteger(reply.data.attempt) && reply.data.attempt > 0);
+  assert.ok(fixture.replies.some((item) => item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL &&
+    item.data.type === "invalidate" && item.data.attempt === reply.data.attempt));
+  assert.equal(reply.targetOrigin, "https://pc.ctyun.cn");
+  assert.doesNotMatch(JSON.stringify(reply.data), /assistant-user|assistant-password/);
+  const decode = (value) => Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+  const rawKey = await crypto.subtle.decrypt({ name: "RSA-OAEP" }, pair.privateKey, decode(reply.data.wrappedKey));
+  const aesKey = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: decode(reply.data.iv), additionalData: new TextEncoder().encode(challenge) },
+    aesKey, decode(reply.data.ciphertext),
+  );
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(plaintext)), {
+    username: "assistant-user", password: " assistant-password ",
+  });
+});
+
+test("候选加密期间和官方请求等待期间重复点击都不会并发提交", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const fixture = setup("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const state = await fixture.client.call({ action: "state" });
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "arm", pageId: state.pageId,
+    challenge: "slow-candidate", publicKey: btoa(String.fromCharCode(...new Uint8Array(publicKey))),
+  }, "https://desk.ctyun.cn");
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) => item.data.type === "ready"); attempt++) {
+    await flush();
+  }
+
+  const firstKey = Promise.withResolvers();
+  let holdFirstKey = true;
+  const nativeSubtle = fixture.child.crypto.subtle;
+  fixture.child.crypto = {
+    getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    subtle: new Proxy(nativeSubtle, {
+      get(target, property) {
+        if (property === "generateKey") return (...args) => {
+          if (holdFirstKey) {
+            holdFirstKey = false;
+            return firstKey.promise.then(() => target.generateKey(...args));
+          }
+          return target.generateKey(...args);
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  const submit = () => fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  const submissions = [];
+  fixture.onSubmit = (credentials) => submissions.push(credentials);
+  submit();
+  await flush();
+  submit();
+  await flush();
+  assert.deepEqual(submissions, []);
+
+  firstKey.resolve();
+  for (let attempt = 0; attempt < 100 && submissions.length === 0; attempt++) {
+    await flush();
+  }
+  const attempts = fixture.replies.filter((item) => item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL &&
+    item.data.type === "candidate").map((item) => item.data.attempt);
+  assert.deepEqual(attempts, [1]);
+  assert.deepEqual(submissions, [{ username: "assistant-user", password: "assistant-password" }]);
+  t.mock.timers.tick(801);
+  submit();
+  await flush();
+  assert.equal(submissions.length, 1);
+});
+
+test("官方显示登录错误后可用相同输入立即重试一次", async () => {
+  const fixture = setup("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const state = await fixture.client.call({ action: "state" });
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "arm", pageId: state.pageId,
+    challenge: "quick-retry", publicKey: btoa(String.fromCharCode(...new Uint8Array(publicKey))),
+  }, "https://desk.ctyun.cn");
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) => item.data.type === "ready"); attempt++) {
+    await flush();
+  }
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  const submissions = [];
+  fixture.onSubmit = (credentials) => {
+    submissions.push(credentials);
+    if (submissions.length === 1) fixture.loginError = true;
+  };
+  const submit = () => fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  submit();
+  for (let attempt = 0; attempt < 100 && submissions.length < 1; attempt++) await flush();
+  submit();
+  for (let attempt = 0; attempt < 100 && submissions.length < 2; attempt++) await flush();
+  assert.equal(submissions.length, 2);
+  assert.equal(fixture.loginError, true);
+  submit();
+  await flush();
+  assert.equal(submissions.length, 2);
+  assert.deepEqual(fixture.replies.filter((item) => item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL &&
+    item.data.type === "candidate").map((item) => item.data.attempt), [1, 2]);
+});
+
+test("原生表单约束失败后修改输入仍可提交", async () => {
+  const fixture = setup("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const state = await fixture.client.call({ action: "state" });
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "arm", pageId: state.pageId,
+    challenge: "native-validation", publicKey: btoa(String.fromCharCode(...new Uint8Array(publicKey))),
+  }, "https://desk.ctyun.cn");
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) => item.data.type === "ready"); attempt++) {
+    await flush();
+  }
+
+  let valid = false;
+  fixture.loginForm.button.form = { checkValidity: () => valid };
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  const submissions = [];
+  fixture.onSubmit = (credentials) => submissions.push(credentials);
+  const submit = () => fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  submit();
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) =>
+    item.data.type === "candidate" && item.data.attempt === 1); attempt++) await flush();
+  assert.deepEqual(submissions, []);
+  assert.equal(fixture.loginForm.username.readOnly, false);
+
+  fixture.loginForm.password.value = "valid-password";
+  fixture.child.document.emit("input", {
+    type: "input", isTrusted: true, target: fixture.loginForm.password,
+  });
+  valid = true;
+  submit();
+  for (let attempt = 0; attempt < 100 && submissions.length === 0; attempt++) await flush();
+  assert.deepEqual(submissions, [{ username: "assistant-user", password: "valid-password" }]);
+});
+
+test("捕获公钥尚未就绪时暂存官方提交，收到 arm 后加密并继续提交", async () => {
+  const fixture = setup("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const state = await fixture.client.call({ action: "state" });
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  const submissions = [];
+  fixture.onSubmit = (credentials) => submissions.push(credentials);
+  let defaultPrevented = false;
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() { defaultPrevented = true; }, stopImmediatePropagation() {},
+  });
+  assert.equal(defaultPrevented, true);
+  assert.deepEqual(submissions, []);
+  assert.equal(fixture.loginForm.username.readOnly, true);
+
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "arm", pageId: state.pageId,
+    challenge: "late-arm", publicKey: btoa(String.fromCharCode(...new Uint8Array(publicKey))),
+  }, "https://desk.ctyun.cn");
+  for (let attempt = 0; attempt < 100 && submissions.length === 0; attempt++) await flush();
+  assert.deepEqual(submissions, [{ username: "assistant-user", password: "assistant-password" }]);
+  assert.equal(fixture.loginForm.username.readOnly, false);
+  const candidate = fixture.replies.find((item) => item.data.channel === ASSISTANT_CREDENTIAL_CHANNEL &&
+    item.data.type === "candidate");
+  assert.ok(candidate);
+  assert.equal(candidate.data.attempt, 1);
+});
+
+test("清理消息在 IAM 路由变化后仍会取消尚未就绪的暂存提交", async () => {
+  const fixture = setup("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  const submissions = [];
+  fixture.onSubmit = (credentials) => submissions.push(credentials);
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  assert.equal(fixture.loginForm.username.readOnly, true);
+  fixture.child.location.hash = "#/mindo";
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "clear", pageId: "", challenge: "",
+  }, "https://desk.ctyun.cn");
+  await flush();
+  assert.equal(fixture.loginForm.username.readOnly, false);
+  assert.deepEqual(submissions, []);
+  assert.equal(fixture.replies.some((item) => item.data.type === "candidate"), false);
+});
+
+test("clear 在公钥导入期间使迟到的 arm 失效", async () => {
+  const fixture = setup("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const state = await fixture.client.call({ action: "state" });
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  const submissions = [];
+  fixture.onSubmit = (credentials) => submissions.push(credentials);
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  const importStarted = Promise.withResolvers();
+  const finishImport = Promise.withResolvers();
+  const nativeSubtle = fixture.child.crypto.subtle;
+  fixture.child.crypto = {
+    getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    subtle: new Proxy(nativeSubtle, {
+      get(target, property) {
+        if (property === "importKey") return (...args) => {
+          if (args[0] === "spki") {
+            importStarted.resolve();
+            return finishImport.promise.then(() => target.importKey(...args));
+          }
+          return target.importKey(...args);
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "arm", pageId: state.pageId,
+    challenge: "cancel-during-import", publicKey: btoa(String.fromCharCode(...new Uint8Array(publicKey))),
+  }, "https://desk.ctyun.cn");
+  await importStarted.promise;
+  fixture.child.location.hash = "#/mindo";
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "clear", pageId: state.pageId, challenge: "cancel-during-import",
+  }, "https://desk.ctyun.cn");
+  await flush();
+  finishImport.resolve();
+  await flush();
+  assert.deepEqual(submissions, []);
+  assert.equal(fixture.loginForm.username.readOnly, false);
+  assert.equal(fixture.replies.some((item) => item.data.type === "ready"), false);
+});
+
+test("释放接收端后，迟到的候选加密不能继续触发表单", async () => {
+  const fixture = setup("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const state = await fixture.client.call({ action: "state" });
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  fixture.childProxy.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "arm", pageId: state.pageId,
+    challenge: "dispose-during-encryption", publicKey: btoa(String.fromCharCode(...new Uint8Array(publicKey))),
+  }, "https://desk.ctyun.cn");
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) => item.data.type === "ready"); attempt++) {
+    await flush();
+  }
+  const generateStarted = Promise.withResolvers();
+  const finishGenerate = Promise.withResolvers();
+  const nativeSubtle = fixture.child.crypto.subtle;
+  fixture.child.crypto = {
+    getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    subtle: new Proxy(nativeSubtle, {
+      get(target, property) {
+        if (property === "generateKey") return (...args) => {
+          generateStarted.resolve();
+          return finishGenerate.promise.then(() => target.generateKey(...args));
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  const submissions = [];
+  fixture.onSubmit = (credentials) => submissions.push(credentials);
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  await generateStarted.promise;
+  fixture.stop();
+  finishGenerate.resolve();
+  for (let attempt = 0; attempt < 100 && fixture.loginForm.username.readOnly; attempt++) await flush();
+  assert.deepEqual(submissions, []);
+  assert.equal(fixture.replies.some((item) => item.data.type === "candidate"), false);
+  assert.equal(fixture.loginForm.username.readOnly, false);
+});
+
+test("Electron 直接通道为当前登录文档安装候选监听器，释放后停止接收", async () => {
+  const fixture = createAssistantFrame(installAssistantReceiver, "https://desk.ctyun.cn/cloudB/dy/iam/#/login?scope=password");
+  fixture.stop();
+  const direct = new AssistantFrameClient({ contentWindow: fixture.child, contentDocument: fixture.child.document }, true);
+  const credentials = [];
+  direct.onCredential = (message) => credentials.push(message);
+  cleanups.push(() => { direct.dispose(); fixture.stop(); });
+  const state = await direct.call({ action: "state" });
+  await direct.call({ action: "state" });
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  const arm = {
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "arm", pageId: state.pageId, challenge: "direct-fixture",
+    publicKey: btoa(String.fromCharCode(...new Uint8Array(publicKey))),
+  };
+  fixture.childProxy.postMessage(arm, "https://desk.ctyun.cn");
+  for (let attempt = 0; attempt < 100 && !credentials.some((item) => item.type === "ready"); attempt++) await flush();
+  assert.equal(credentials.filter((item) => item.type === "ready").length, 1);
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  for (let attempt = 0; attempt < 100 && !credentials.some((item) => item.type === "candidate"); attempt++) await flush();
+  assert.equal(credentials.filter((item) => item.type === "candidate").length, 1);
+  assert.equal(fixture.replies.length, 0);
+  direct.dispose();
+  fixture.childProxy.postMessage({ ...arm, challenge: "after-dispose" }, "https://desk.ctyun.cn");
+  await flush();
+  assert.equal(credentials.filter((item) => item.type === "ready").length, 1);
 });
 
 test("登录 iframe 通过官方 scope 停止本机探测，重载一次后持续探测不重复导航", async () => {
@@ -232,7 +669,7 @@ test("导航会终止在途操作，迟到回执不能恢复旧请求且不自�
   const state = await fixture.client.call({ action: "state" });
   assert.notEqual(state.pageId, oldPageId);
   assert.equal(fixture.sent.filter((entry) => entry.data.request.action === "chat").length, 1);
-  await assert.rejects(fixture.client.call({ action: "identity" }, oldPageId), /页面已变化/);
+  await assert.rejects(fixture.client.call({ action: "chat", question: "fixture" }, oldPageId), /页面已变化/);
 });
 
 test("刷新同一助手 URL 通过页面内 reload 创建新文档", async () => {
@@ -290,9 +727,9 @@ test("消息超时和未安装接收端的状态探测能够结算", async (t) =
   await flush();
   await ready;
   fixture.stop();
-  const identity = fixture.client.call({ action: "identity" });
-  t.mock.timers.tick(20_000);
-  await assert.rejects(identity, (error) => error.kind === "timeout" && !error.retryableAuth);
+  const operation = fixture.client.call({ action: "chat", question: "fixture" });
+  t.mock.timers.tick(125_000);
+  await assert.rejects(operation, (error) => error.kind === "timeout" && !error.retryableAuth);
   const state = fixture.client.call({ action: "state" });
   t.mock.timers.tick(1_000);
   assert.equal(await state, null);

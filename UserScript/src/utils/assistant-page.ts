@@ -4,7 +4,6 @@ import {
   TOKEN_USAGE_PATH, TOKEN_TASKS_PATH, TOKEN_RECEIVE_PATH,
 } from "./assistant-auth";
 import { isAssistantHttpReady, requestAssistantJson, sendAssistantMessage } from "./assistant-http";
-import { readAssistantIdentity, type AssistantIdentity } from "./assistant-identity";
 import { AssistantHttpError, type AssistantChatResult } from "./assistant-response";
 import type { Credentials } from "./credentials";
 
@@ -27,7 +26,6 @@ export type AssistantPageRequest =
   | { action: "startLogin" }
   | { action: "submitLogin"; credentials: Credentials }
   | { action: "clearSession" }
-  | { action: "identity" }
   | { action: "chat"; question: string }
   | { action: "json"; path: string; params: Record<string, unknown> };
 
@@ -37,7 +35,6 @@ export interface AssistantPageResults {
   startLogin: boolean;
   submitLogin: "submitted" | "verification-required";
   clearSession: void;
-  identity: AssistantIdentity;
   chat: AssistantChatResult;
   json: unknown;
 }
@@ -200,8 +197,6 @@ export async function executeAssistantPage(win: Window, request: AssistantPageRe
       }
       win.sessionStorage.setItem("logoutTag", "true");
       return;
-    case "identity":
-      return readAssistantIdentity(win);
     case "chat":
       if (!state.sessionReady) throw new AssistantHttpError("unauthorized", "助手登录状态已失效", 401, true);
       if (!state.chatReady) throw new AssistantHttpError("configuration", "助手云端模型尚未就绪");

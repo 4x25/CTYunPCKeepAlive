@@ -86,7 +86,8 @@ agent-browser --session ctyun-client connect 9222
 
 - 凭据由 `UserScript/src/utils/credentials.ts` 管理：Web Crypto AES-GCM 加密，密文存 `pc.ctyun.cn` 的 localStorage（`CTYunPCKeepAlive_CREDENTIALS`），随机不可导出密钥存同源 IndexedDB（`CTYunPCKeepAlive`）。不要改回 Electron safeStorage/IPC 方案，也不要把明文写入磁盘或日志。
 - 主站密码登录成功后由 `src/utils/credential-capture.ts` 保存；必须等进入 `#/desktop-list` 且 `authData` 更新后才写。验证码登录不会保存凭据。
-- 助手使用常驻 iframe（id `CTYunPCKeepAlive-assistant`）。`src/utils/assistant.ts` 负责自动登录、会话绑定、失效重登、并发合并；`assistant-bridge.ts` 管理双通道、页面实例 ID 与消息回执，继续使用官方 `login-success` 回跳消息；`assistant-http.ts` / `assistant-response.ts` 负责在 iframe 内发 HTTP 对话并解析 SSE/JSON；`assistant-identity.ts` 负责人工登录后的账号一致性校验。
+- 助手使用常驻 iframe（id `CTYunPCKeepAlive-assistant`）。`src/utils/assistant.ts` 负责自动登录、会话绑定、失效重登、并发合并；`assistant-bridge.ts` 管理双通道、页面实例 ID、消息回执及官方密码登录候选的加密传输，继续使用官方 `login-success` 回跳消息；Electron 直接通道为当前 iframe 文档安装并释放接收端。`assistant-http.ts` / `assistant-response.ts` 负责在 iframe 内发 HTTP 对话并解析 SSE/JSON。
+- 助手人工密码登录的候选凭据先在内存中准备密文，会话就绪后才写入主站 localStorage 的 `CTYunPCKeepAlive_ASSISTANT_CREDENTIALS`。自动登录优先读取助手凭据，缺失时使用主站凭据；主站密码凭据更新或退出时同时清理助手条目。
 - **助手页面只在需要人工介入时显示**（自动登录失败、验证码/二次验证、缺少凭据），人工登录成功后必须自动收起并继续原任务。不要恢复“查看助手”入口或常驻状态展示。
 - 助手 HTTP 对话必须收到有效回复和正常结束标记才算成功；HTTP 200 的业务失败、空回复、截断、异常断流、超时都要判失败。明确 401 且尚未生成时才能重登重试一次，结果未知时不能自动重发。
 

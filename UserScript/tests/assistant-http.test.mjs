@@ -11,7 +11,6 @@ registerHooks({
   },
 });
 const { isAssistantHttpReady, requestAssistantJson, sendAssistantMessage } = await import("../src/utils/assistant-http.ts");
-const { readAssistantIdentity } = await import("../src/utils/assistant-identity.ts");
 const { TOKEN_TASKS_PATH, TOKEN_USAGE_PATH } = await import("../src/utils/assistant-auth.ts");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -79,10 +78,6 @@ function esmFixture() {
     store, storeAlias: store,
     // 新版将接口函数一起导出，不能把含 wenc 路径的业务函数误认成 URL 转换器。
     queryCloudDesktop: () => "/ai/portal/wenc/v1/cospace/queryYunComputerStatus",
-    tenantList: () => {
-      void "/ai/portal/v2/user/queryUserTenantInfo";
-      return { data: { data: { data: [{ tenantIdStr: "fixture-tenant" }] } } };
-    },
   };
   win.document.querySelectorAll = () => [
     { getAttribute: (name) => name === "href" ? moduleUrl : null },
@@ -109,7 +104,6 @@ test("新版 ESM 页面共享官方模块单例，兼容合并导出及新路由
   const ready = await Promise.all(Array.from({ length: 20 }, () => isAssistantHttpReady(fixture.win)));
   assert.ok(ready.every(Boolean));
   assert.equal(fixture.imports, 1);
-  assert.deepEqual(await readAssistantIdentity(fixture.win), { tenantIds: ["fixture-tenant"] });
   assert.equal((await sendAssistantMessage(fixture.win, "fixture question")).text, "fixture answer");
   assert.equal(fixture.imports, 1);
 });

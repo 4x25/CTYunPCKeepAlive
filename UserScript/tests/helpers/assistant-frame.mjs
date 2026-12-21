@@ -36,15 +36,18 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
     sessionStorage: memoryStorage(),
     innerWidth: 900,
     innerHeight: 500,
+    crypto: globalThis.crypto,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
     getComputedStyle: (element) => ({ display: element.display || "block", visibility: element.visibility || "visible" }),
     Event,
     HTMLInputElement: class {
+      readOnly = false;
       set value(value) { this.current = value; }
       get value() { return this.current || ""; }
       dispatchEvent() {}
     },
     httpReady: !new URL(url).hash.startsWith("#/login"),
-    tenantIds: ["tenant-a"],
   };
   const sent = [];
   const replies = [];
@@ -63,7 +66,7 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
   const parentProxy = {
     postMessage(data, targetOrigin) {
       if (targetOrigin !== "https://pc.ctyun.cn") return;
-      const event = { data: structuredClone(data), origin: child.location.origin, source: childProxy };
+      const event = { data: structuredClone(data), origin: child.location.origin, source: childProxy, targetOrigin };
       replies.push(event);
       queueMicrotask(() => parent.emit("message", event));
     },
@@ -100,7 +103,24 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
   function makeDocument() {
     const username = new child.HTMLInputElement();
     const password = new child.HTMLInputElement();
+    const documentEvents = eventTarget();
+    const visibleElement = { getClientRects: () => [{}] };
+    const loginButton = {
+      textContent: "安全登录",
+      disabled: false,
+      closest(selector) { return selector === "button" ? loginButton : null; },
+      click: () => fixture.onSubmit({ username: username.value, password: password.value }),
+    };
+    const loginEntry = {
+      ...visibleElement,
+      textContent: "立即登录",
+      click() {
+        fixture.loginClicks++;
+        fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login");
+      },
+    };
     const doc = {
+      ...documentEvents,
       readyState: "complete", defaultView: child, location: child.location, cookie: "",
       getElementById: () => ({}),
       querySelector(selector) {
@@ -118,15 +138,14 @@ export function createAssistantFrame(installReceiver, url = "https://eaichat.cty
         }] : [];
         if (selector !== "button") return [];
         if (child.location.origin === "https://desk.ctyun.cn") {
-          return [{ textContent: "安全登录", disabled: false, click: () => fixture.onSubmit({ username: username.value, password: password.value }) }];
+          return [loginButton];
         }
-        return [{ ...visibleElement, textContent: "立即登录", click() {
-          fixture.loginClicks++;
-          fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login");
-        } }];
+        return [loginEntry];
       },
     };
-    const visibleElement = { ownerDocument: doc, getClientRects: () => [{}] };
+    visibleElement.ownerDocument = doc;
+    loginEntry.ownerDocument = doc;
+    fixture.loginForm = { username, password, button: loginButton };
     return doc;
   }
   function reload() {

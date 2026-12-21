@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 import { IDBFactory } from "fake-indexeddb";
 import {
-  CREDENTIALS_DATABASE, CREDENTIALS_STORAGE_KEY, clearCredentials,
-  getCredentialStatus, loadCredentials, saveCredentials,
+  ASSISTANT_CREDENTIALS_STORAGE_KEY, CREDENTIALS_DATABASE, CREDENTIALS_STORAGE_KEY, clearCredentials,
+  getCredentialStatus, loadCredentials, prepareAssistantCredentials, saveCredentials,
 } from "../src/utils/credentials.ts";
 
 const originals = new Map(["location", "localStorage", "indexedDB"].map((name) => [name, globalThis[name]]));
@@ -152,4 +152,64 @@ test("加密期间主站账号变化时放弃写入，并校验身份元数据�
   storage.set("authData", JSON.stringify({ userId: "account-a" }));
   storage.set(CREDENTIALS_STORAGE_KEY, JSON.stringify({ ...record, accountId: "account-a" }));
   await assert.rejects(loadCredentials(), /无法解密/);
+});
+
+test("助手凭据使用独立密文条目，准备阶段不写入，提交后可按需解密", async () => {
+  const commit = await prepareAssistantCredentials({ username: " assistant-user ", password: "assistant-password" });
+  assert.equal(storage.has(ASSISTANT_CREDENTIALS_STORAGE_KEY), false);
+  assert.deepEqual(getCredentialStatus("assistant"), { saved: false, revision: undefined });
+  assert.equal(commit(), true);
+  const raw = storage.get(ASSISTANT_CREDENTIALS_STORAGE_KEY);
+  assert.ok(raw && !raw.includes("assistant-password") && !raw.includes("assistant-user"));
+  const loaded = await loadCredentials("assistant");
+  assert.equal(loaded.username, "assistant-user");
+  assert.equal(loaded.password, "assistant-password");
+  assert.deepEqual(getCredentialStatus("assistant"), { saved: true, revision: loaded.revision });
+  assert.ok(storage.has(CREDENTIALS_STORAGE_KEY) === false);
+});
+
+test("主站和助手凭据密文可并存且仅各自解密", async () => {
+  await saveCredentials({ username: "main-user", password: "main-password" });
+  const commit = await prepareAssistantCredentials({ username: "assistant-user", password: "assistant-password" });
+  assert.equal(commit(), true);
+  assert.equal((await loadCredentials()).username, "main-user");
+  assert.equal((await loadCredentials("assistant")).username, "assistant-user");
+  const mainRecord = JSON.parse(storage.get(CREDENTIALS_STORAGE_KEY));
+  const assistantRecord = JSON.parse(storage.get(ASSISTANT_CREDENTIALS_STORAGE_KEY));
+  storage.set(CREDENTIALS_STORAGE_KEY, JSON.stringify(assistantRecord));
+  await assert.rejects(loadCredentials(), /无法解密/);
+  storage.set(CREDENTIALS_STORAGE_KEY, JSON.stringify(mainRecord));
+  storage.set(ASSISTANT_CREDENTIALS_STORAGE_KEY, JSON.stringify(mainRecord));
+  await assert.rejects(loadCredentials("assistant"), /无法解密/);
+});
+
+test("主站凭据保存会清理助手凭据，退出会同时清理两个条目", async () => {
+  const commit = await prepareAssistantCredentials({ username: "assistant-user", password: "assistant-password" });
+  assert.equal(commit(), true);
+  assert.ok(storage.has(ASSISTANT_CREDENTIALS_STORAGE_KEY));
+  await saveCredentials({ username: "main-user", password: "main-password" });
+  assert.equal(storage.has(ASSISTANT_CREDENTIALS_STORAGE_KEY), false);
+  assert.equal(storage.has(CREDENTIALS_STORAGE_KEY), true);
+  clearCredentials();
+  assert.equal(storage.has(CREDENTIALS_STORAGE_KEY), false);
+  assert.equal(storage.has(ASSISTANT_CREDENTIALS_STORAGE_KEY), false);
+});
+
+test("助手密文提交前检测到其他标签页更新时放弃写入", async () => {
+  const commit = await prepareAssistantCredentials({ username: "assistant-user", password: "assistant-password" });
+  storage.set(CREDENTIALS_STORAGE_KEY, JSON.stringify({ changed: true }));
+  assert.equal(commit(), false);
+  assert.equal(storage.has(ASSISTANT_CREDENTIALS_STORAGE_KEY), false);
+});
+
+test("助手凭据只对保存时的主站账号可用", async () => {
+  const commit = await prepareAssistantCredentials({ username: "assistant-user", password: "assistant-password" });
+  assert.equal(commit(), true);
+  const raw = storage.get(ASSISTANT_CREDENTIALS_STORAGE_KEY);
+  storage.set("authData", JSON.stringify({ userId: "account-b" }));
+  assert.equal(getCredentialStatus("assistant").saved, false);
+  assert.equal(await loadCredentials("assistant"), null);
+  assert.equal(storage.get(ASSISTANT_CREDENTIALS_STORAGE_KEY), raw);
+  storage.set("authData", JSON.stringify({ userId: "account-a" }));
+  assert.equal((await loadCredentials("assistant")).password, "assistant-password");
 });

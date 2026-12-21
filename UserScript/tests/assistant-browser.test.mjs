@@ -8,13 +8,24 @@ registerHooks({
     if (context.parentURL?.endsWith("/src/utils/assistant.ts")) {
       const stubs = {
         "./env": "export const isElectronClient = false;",
-        "./nativeFunctions": "export const setTimeout = (...args) => globalThis.setTimeout(...args);",
-        "./credentials": `export const getCredentialStatus = () => ({ saved: globalThis.__browserSaved, revision: globalThis.__browserRevision });
-          export const getCurrentAccountId = () => "user-a";
-          export const loadCredentials = async () => {
-            await globalThis.__browserBeforeCredentials?.();
-            return { username: "fixture-user", password: "fixture-password", revision: globalThis.__browserRevision };
-          };`,
+        "./nativeFunctions": "export const setTimeout = (...args) => globalThis.setTimeout(...args); export const clearTimeout = (...args) => globalThis.clearTimeout(...args);",
+        "./credentials": `export const getCredentialStatus = (source = "main") => source === "assistant"
+            ? ({ saved: globalThis.__browserAssistantSaved, revision: globalThis.__browserAssistantRevision })
+            : ({ saved: globalThis.__browserSaved, revision: globalThis.__browserRevision });
+           export const getCurrentAccountId = () => "user-a";
+           export const loadCredentials = async (source = "main") => {
+             globalThis.__browserCredentialLoads.push(source);
+             await globalThis.__browserBeforeCredentials?.();
+             if (source === "assistant" && globalThis.__browserAssistantSaved) {
+               return { username: "assistant-fixture-user", password: "assistant-fixture-password", revision: globalThis.__browserAssistantRevision };
+             }
+             return { username: "fixture-user", password: "fixture-password", revision: globalThis.__browserRevision };
+           };
+           export const prepareAssistantCredentials = async (value) => {
+              await globalThis.__browserBeforePrepareAssistant?.();
+              globalThis.__browserPreparedAssistant = { ...value };
+              return () => { globalThis.__browserCommittedAssistant = true; return true; };
+            };`,
       };
       if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
     }
@@ -26,10 +37,6 @@ registerHooks({
           };
           export const sendAssistantMessage = (...args) => globalThis.__browserChat(...args);
           export const requestAssistantJson = (...args) => globalThis.__browserJson(...args);`,
-        "./assistant-identity": `export const readAssistantIdentity = async (win) => {
-          win.identityReads = (win.identityReads || 0) + 1;
-          return win.readIdentity ? win.readIdentity() : { tenantIds: win.tenantIds, userId: "user-a" };
-        };`,
       };
       if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
     }
@@ -42,8 +49,8 @@ registerHooks({
 
 const {
   doMission4, ensureAssistantSession, handleAssistantMessage, requestAssistantFrameJson,
-  cancelManualAssistantLogin, releaseAssistantFrame,
-  checkAssistantLogin, refreshAssistantFrame, invalidateAssistantAccount,
+  cancelManualAssistantLogin, checkAssistantLogin, closeAssistantDrawer, refreshAssistantFrame, releaseAssistantFrame,
+  invalidateAssistantAccount,
 } = await import("../src/utils/assistant.ts");
 const { fetchTokenSnapshot } = await import("../src/utils/token-api.ts");
 const { installAssistantReceiver } = await import("../src/utils/assistant-bridge.ts");
@@ -60,7 +67,13 @@ beforeEach((t) => {
   logStore.getState().clear();
   globalThis.__browserSaved = true;
   globalThis.__browserRevision = "account-a";
+  globalThis.__browserAssistantSaved = false;
+  globalThis.__browserAssistantRevision = undefined;
+  globalThis.__browserCredentialLoads = [];
+  globalThis.__browserPreparedAssistant = undefined;
+  globalThis.__browserCommittedAssistant = false;
   globalThis.__browserBeforeCredentials = undefined;
+  globalThis.__browserBeforePrepareAssistant = undefined;
   globalThis.__browserChat = async () => ({ status: 200, text: "fixture reply", finishReason: "stop", format: "sse", eventCount: 2 });
   globalThis.__browserJson = async () => ({ resultCode: 0, data: {} });
   fixture = createAssistantFrame(installAssistantReceiver);
@@ -94,13 +107,25 @@ function waitForManualPage() {
   });
 }
 
+function holdStateReply(nth = 1) {
+  const emit = fixture.parent.emit;
+  const held = Promise.withResolvers();
+  fixture.parent.emit = (type, event) => {
+    if (event.data?.value?.pageId && --nth === 0) {
+      fixture.parent.emit = emit;
+      held.resolve(() => emit(type, event));
+    } else emit(type, event);
+  };
+  return held.promise;
+}
+
 test("浏览器通过消息通道完成对话和 Token 查询，全程无需跨域 DOM 访问", async () => {
   const first = doMission4();
   assert.equal(doMission4(), first);
   await first;
   assert.equal(useAssistant.getState().status, "ready");
   assert.equal(useAssistant.getState().open, false);
-  assert.equal(fixture.sent.filter((item) => item.data.request.action === "chat").length, 1);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "chat").length, 1);
   assert.deepEqual(await requestAssistantFrameJson("/ai/portal/v1/platform/cp/usage/summry"), { resultCode: 0, data: {} });
 });
 
@@ -118,7 +143,7 @@ test("协议不兼容立即结束初始化，返回明确原因并释放占用",
   assert.equal(useAssistant.getState().status, "error");
   assert.equal(fixture.frame.inert, false);
   assert.equal(fixture.loginClicks, 0);
-  assert.equal(fixture.sent.length, 1);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "state").length, 1);
 });
 
 for (const option of ["refresh", "retryInitialization"]) {
@@ -131,7 +156,7 @@ for (const option of ["refresh", "retryInitialization"]) {
     };
     await ensureAssistantSession({ [option]: true });
     assert.equal(useAssistant.getState().status, "ready");
-    assert.equal(fixture.sent.filter((item) => item.data.request.action === "reload").length, 1);
+    assert.equal(fixture.sent.filter((item) => item.data.request?.action === "reload").length, 1);
     assert.equal(fixture.loginClicks, 0);
   });
 }
@@ -139,7 +164,7 @@ for (const option of ["refresh", "retryInitialization"]) {
 test("显式恢复后仍不兼容时停止，不循环刷新", async () => {
   fixture.child.httpError = true;
   await assert.rejects(ensureAssistantSession({ retryInitialization: true }), /助手协议初始化失败/);
-  assert.equal(fixture.sent.filter((item) => item.data.request.action === "reload").length, 1);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "reload").length, 1);
   assert.equal(fixture.frame.inert, false);
 });
 
@@ -151,11 +176,11 @@ test("登录态先于模型就绪时 Token 可以查询，对话等待模型后�
   assert.deepEqual(await requestAssistantFrameJson("/ai/portal/v1/platform/cp/usage/summry"), { resultCode: 0, data: {} });
   const operation = doMission4();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(fixture.sent.filter((item) => item.data.request.action === "chat").length, 0);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "chat").length, 0);
   fixture.child.modelReady = true;
   t.mock.timers.tick(200);
   await operation;
-  assert.equal(fixture.sent.filter((item) => item.data.request.action === "chat").length, 1);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "chat").length, 1);
   assert.equal(fixture.loginClicks, 0);
 });
 
@@ -166,34 +191,30 @@ test("模型一直未就绪时到期结束，对话没有发送也不触发重�
   await new Promise((resolve) => setImmediate(resolve));
   t.mock.timers.tick(45_000);
   await operation;
-  assert.equal(fixture.sent.filter((item) => item.data.request.action === "chat").length, 0);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "chat").length, 0);
   assert.equal(fixture.loginClicks, 0);
   assert.equal(fixture.frame.inert, false);
 });
 
-test("同账号已有会话在重绑前先核验身份，不退出或提交密码", async () => {
+test("已有助手会话可以直接绑定，不退出或提交密码", async () => {
   localStorage.removeItem(bindingKey);
   await ensureAssistantSession({ silent: true });
-  assert.equal(fixture.child.identityReads, 1);
   assert.equal(fixture.loginClicks, 0);
   assert.equal(localStorage.getItem(bindingKey), "account-a");
-  assert.ok(!fixture.sent.some((item) => ["clearSession", "submitLogin"].includes(item.data.request.action)));
+  assert.ok(!fixture.sent.some((item) => ["clearSession", "submitLogin"].includes(item.data.request?.action)));
 });
 
-test("刷新后即使存在本地绑定，也要核验新页面的账号，同页检查可复用核验结果", async () => {
+test("刷新后重新绑定新页面，同页检查可复用绑定结果", async () => {
   await ensureAssistantSession({ silent: true });
   await ensureAssistantSession({ silent: true });
-  assert.equal(fixture.child.identityReads, 1);
   fixture.navigate("https://eaichat.ctyun.cn/chat/#/aichat");
-  fixture.child.tenantIds = ["other"];
-  await assert.rejects(requestAssistantFrameJson("/ai/portal/v1/platform/cp/usage/summry"), /重新核验/);
-  await assert.rejects(ensureAssistantSession({ silent: true }), /同一账号/);
-  assert.equal(fixture.child.identityReads, 2);
-  assert.equal(localStorage.getItem(bindingKey), null);
-  assert.equal(useAssistant.getState().status, "manual");
+  await assert.rejects(requestAssistantFrameJson("/ai/portal/v1/platform/cp/usage/summry"), /重新登录/);
+  await ensureAssistantSession({ silent: true });
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+  assert.equal(useAssistant.getState().status, "ready");
 });
 
-test("无密码时通过官方统一认证直接回跳，校验身份后才绑定", async () => {
+test("无密码时通过官方统一认证直接回跳后绑定", async () => {
   globalThis.__browserSaved = false;
   globalThis.__browserRevision = undefined;
   localStorage.removeItem(bindingKey);
@@ -202,44 +223,34 @@ test("无密码时通过官方统一认证直接回跳，校验身份后才绑�
   await new Promise((resolve) => setImmediate(resolve));
   fixture.loginSuccess();
   await login;
-  assert.equal(fixture.child.identityReads, 1);
   assert.equal(localStorage.getItem(bindingKey), "account:user-a");
   assert.equal(useAssistant.getState().status, "ready");
   assert.equal(useAssistant.getState().open, false);
-  assert.ok(!fixture.sent.some((item) => item.data.request.action === "submitLogin"));
+  assert.ok(!fixture.sent.some((item) => item.data.request?.action === "submitLogin"));
 });
 
-test("未绑定的助手账号与主站不匹配时，后台检查拒绝复用且不自动清除会话", async () => {
+test("未绑定的助手会话可以直接复用且不会清除会话", async () => {
   localStorage.removeItem(bindingKey);
-  fixture.child.tenantIds = ["other"];
-  await assert.rejects(ensureAssistantSession({ silent: true }), /同一账号/);
-  assert.equal(useAssistant.getState().status, "manual");
+  await ensureAssistantSession({ silent: true });
+  assert.equal(useAssistant.getState().status, "ready");
   assert.equal(useAssistant.getState().open, false);
-  assert.equal(localStorage.getItem(bindingKey), null);
-  assert.ok(!fixture.sent.some((item) => ["clearSession", "submitLogin", "json"].includes(item.data.request.action)));
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+  assert.ok(!fixture.sent.some((item) => ["clearSession", "submitLogin", "json"].includes(item.data.request?.action)));
 });
 
-test("仅有相同租户时，新绑定需手动确认，用户标识明确不匹配时拒绝绑定", async () => {
+test("已有助手会话不需要额外操作即可绑定", async () => {
   localStorage.removeItem(bindingKey);
-  fixture.child.readIdentity = () => ({ tenantIds: ["tenant-a"], userId: "user-b" });
-  await assert.rejects(ensureAssistantSession({ silent: true }), /同一账号/);
-  fixture.child.readIdentity = () => ({ tenantIds: ["tenant-a"] });
-  await assert.rejects(ensureAssistantSession({ silent: true }), /核对助手账号/);
   const operation = ensureAssistantSession({ manual: true });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(useAssistant.getState().open, true);
-  assert.equal(localStorage.getItem(bindingKey), null);
-  assert.equal(await checkAssistantLogin(), true);
   await operation;
   assert.equal(useAssistant.getState().open, false);
   assert.equal(localStorage.getItem(bindingKey), "account-a");
 });
 
-test("统一登录回跳晚于后台检查结束时，恢复核验并更新状态", async () => {
+test("统一登录回跳晚于后台检查结束时，恢复会话并更新状态", async () => {
   globalThis.__browserSaved = false;
   globalThis.__browserRevision = undefined;
   fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
-  await assert.rejects(ensureAssistantSession({ silent: true }), /统一登录需要确认/);
+  await assert.rejects(ensureAssistantSession({ silent: true }), /统一登录需要人工登录/);
   fixture.loginSuccess();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(useAssistant.getState().status, "ready");
@@ -251,7 +262,7 @@ test("无已存密码时仍检查官方入口，需要操作才提示，点击�
   globalThis.__browserSaved = false;
   globalThis.__browserRevision = undefined;
   fixture.navigate("https://eaichat.ctyun.cn/chat/#/login");
-  await assert.rejects(ensureAssistantSession({ silent: true }), /统一登录需要确认/);
+  await assert.rejects(ensureAssistantSession({ silent: true }), /统一登录需要人工登录/);
   assert.equal(fixture.loginClicks, 1);
   assert.equal(useAssistant.getState().status, "manual");
   assert.equal(useAssistant.getState().open, false);
@@ -271,7 +282,7 @@ test("明确失效时退出旧会话，并复用官方 login-success 回跳", as
   assert.equal(fixture.loginClicks, 1);
   assert.equal(localStorage.getItem(bindingKey), "account-a");
   assert.equal(useAssistant.getState().open, false);
-  const login = fixture.sent.find((item) => item.data.request.action === "submitLogin");
+  const login = fixture.sent.find((item) => item.data.request?.action === "submitLogin");
   assert.equal(login.targetOrigin, "https://desk.ctyun.cn");
 });
 
@@ -319,6 +330,7 @@ for (const step of ["等待助手登录入口", "等待统一登录表单", "等
     fixture.onSubmit = () => { submissions++; };
     const manual = waitForManualPage();
     const operation = ensureAssistantSession();
+    const cancelled = assert.rejects(operation, /取消手动登录/);
     await new Promise((resolve) => setImmediate(resolve));
     t.mock.timers.tick(45_000);
     await manual;
@@ -327,7 +339,7 @@ for (const step of ["等待助手登录入口", "等待统一登录表单", "等
     cancelManualAssistantLogin();
     await new Promise((resolve) => setImmediate(resolve));
     t.mock.timers.tick(500);
-    await assert.rejects(operation, /取消手动登录/);
+    await cancelled;
     assert.ok(message.includes(step));
     assert.equal(timeout.context.step, step);
     assert.equal(timeout.context.loginSubmissions, step === "等待统一登录成功回跳" ? 1 : 0);
@@ -350,6 +362,314 @@ test("浏览器人工登录成功后收起抽屉并继续任务", async () => {
   assert.equal(useAssistant.getState().status, "ready");
 });
 
+test("我已登录在自动轮询暂停时立即恢复原任务，连点只检查和发送一次", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  globalThis.__browserSaved = false;
+  localStorage.removeItem(bindingKey);
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const operation = doMission4();
+  await waitForManualPage();
+  await new Promise((resolve) => setImmediate(resolve));
+  fixture.navigate("https://eaichat.ctyun.cn/chat/#/mindo/s");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(useAssistant.getState().open, true);
+  const start = fixture.sent.length;
+  const first = checkAssistantLogin();
+  assert.equal(checkAssistantLogin(), first);
+  assert.equal(await first, true);
+  await operation;
+  assert.equal(useAssistant.getState().open, false);
+  assert.equal(useAssistant.getState().status, "ready");
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+  assert.deepEqual(fixture.sent.slice(start).map(item => item.data.request?.action).filter(Boolean),
+    ["state", "state", "chat"]);
+  assert.equal(logStore.getState().logs.filter(l => l.event === "assistant.login.manual_succeeded").length, 1);
+});
+
+test("自动探测回执卡住时可以点我已登录，迟到的回执不会重复完成", { timeout: 3000 }, async () => {
+  const held = holdStateReply();
+  const operation = ensureAssistantSession({ manual: true });
+  const release = await held;
+  assert.equal(await checkAssistantLogin(), true);
+  await operation;
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(useAssistant.getState().open, false);
+  assert.equal(logStore.getState().logs.filter(l => l.event === "assistant.login.manual_succeeded").length, 1);
+});
+
+for (const recovers of [true, false]) {
+  test(`工作台初始化失败时我已登录只重载一次，${recovers ? "恢复会话" : "仍失败时保留登录页"}`, { timeout: 4000 }, async () => {
+    localStorage.removeItem(bindingKey);
+    fixture.child.httpError = true;
+    const operation = ensureAssistantSession({ manual: true });
+    await waitForManualPage();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fixture.reloads, 0);
+    fixture.onNavigate = url => { fixture.child.httpError = !recovers; return url; };
+    assert.equal(await checkAssistantLogin(), recovers);
+    assert.equal(fixture.reloads, 1);
+    assert.equal(fixture.loginClicks, 0);
+    assert.equal(useAssistant.getState().open, !recovers);
+    assert.equal(localStorage.getItem(bindingKey), recovers ? "account-a" : null);
+    if (recovers) await operation;
+    else {
+      assert.match(useAssistant.getState().message, /刷新/);
+      closeAssistantDrawer();
+      await assert.rejects(operation, /取消手动登录/);
+    }
+  });
+}
+
+for (const action of ["关闭", "刷新", "切换账号"]) {
+  test(`点击我已登录后${action}，迟到的成功回执不会绑定旧会话`, { timeout: 3000 }, async () => {
+    localStorage.removeItem(bindingKey);
+    useAssistant.setState({ active: true, debugOpen: true });
+    const held = holdStateReply();
+    const check = checkAssistantLogin();
+    const release = await held;
+    if (action === "关闭") closeAssistantDrawer();
+    else if (action === "刷新") await refreshAssistantFrame();
+    else {
+      globalThis.__browserRevision = "account-b";
+      invalidateAssistantAccount();
+    }
+    release();
+    assert.equal(await check, false);
+    assert.equal(localStorage.getItem(bindingKey), null);
+    assert.notEqual(useAssistant.getState().status, "ready");
+    assert.equal(fixture.frame.inert, false);
+  });
+}
+
+test("官方密码登录候选在登录成功后自动提交助手密文", async () => {
+  globalThis.__browserSaved = false;
+  globalThis.__browserRevision = undefined;
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const operation = ensureAssistantSession({ manual: true });
+  await waitForManualPage();
+  for (let attempt = 0; attempt < 100 && !fixture.sent.some((item) =>
+    item.data.channel === "CTYunPCKeepAlive:assistant-credential-capture:v1" && item.data.type === "arm"); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) =>
+    item.data.channel === "CTYunPCKeepAlive:assistant-credential-capture:v1" && item.data.type === "ready"); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(fixture.replies.some((item) =>
+    item.data.channel === "CTYunPCKeepAlive:assistant-credential-capture:v1" && item.data.type === "ready"));
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  await operation;
+  assert.deepEqual(globalThis.__browserPreparedAssistant, {
+    username: "assistant-user", password: "assistant-password",
+  });
+  assert.equal(globalThis.__browserCommittedAssistant, true);
+  const candidate = fixture.replies.find((item) =>
+    item.data.channel === "CTYunPCKeepAlive:assistant-credential-capture:v1" && item.data.type === "candidate");
+  assert.ok(candidate);
+  assert.equal(candidate.targetOrigin, "https://pc.ctyun.cn");
+  assert.doesNotMatch(JSON.stringify(candidate.data), /assistant-user|assistant-password/);
+  assert.equal(useAssistant.getState().status, "ready");
+});
+
+test("助手重登优先读取独立助手凭据", async () => {
+  globalThis.__browserAssistantSaved = true;
+  globalThis.__browserAssistantRevision = "assistant-revision";
+  let submitted;
+  fixture.onSubmit = (value) => { submitted = value; setImmediate(() => fixture.loginSuccess()); };
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  await ensureAssistantSession();
+  assert.deepEqual(globalThis.__browserCredentialLoads, ["assistant"]);
+  assert.equal(submitted.username, "assistant-fixture-user");
+  assert.equal(submitted.password, "assistant-fixture-password");
+});
+
+test("助手凭据不存在时沿用主站凭据完成自动登录", async () => {
+  let submitted;
+  fixture.onSubmit = (value) => { submitted = value; setImmediate(() => fixture.loginSuccess()); };
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  await ensureAssistantSession();
+  assert.deepEqual(globalThis.__browserCredentialLoads, ["main"]);
+  assert.equal(submitted.username, "fixture-user");
+  assert.equal(submitted.password, "fixture-password");
+});
+
+async function prepareManualPasswordLogin() {
+  globalThis.__browserSaved = false;
+  globalThis.__browserRevision = undefined;
+  localStorage.removeItem(bindingKey);
+  fixture.onSubmit = () => {};
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const operation = ensureAssistantSession({ manual: true });
+  await waitForManualPage();
+  for (let attempt = 0; attempt < 100 && !fixture.sent.some((item) =>
+    item.data.channel === "CTYunPCKeepAlive:assistant-credential-capture:v1" && item.data.type === "arm"); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) =>
+    item.data.channel === "CTYunPCKeepAlive:assistant-credential-capture:v1" && item.data.type === "ready"); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(fixture.replies.some((item) =>
+    item.data.channel === "CTYunPCKeepAlive:assistant-credential-capture:v1" && item.data.type === "ready"));
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  for (let attempt = 0; attempt < 100 && !globalThis.__browserPreparedAssistant; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(globalThis.__browserPreparedAssistant);
+  assert.equal(await checkAssistantLogin(), false);
+  assert.equal(globalThis.__browserCommittedAssistant, false);
+  assert.equal(useAssistant.getState().open, true);
+  fixture.loginSuccess();
+  await new Promise((resolve) => setImmediate(resolve));
+  return { operation };
+}
+
+test("我已登录只在官方密码登录成功后保存一次助手凭据", { timeout: 5000 }, async () => {
+  const { operation } = await prepareManualPasswordLogin();
+  assert.equal(await checkAssistantLogin(), true);
+  await operation;
+  assert.equal(globalThis.__browserCommittedAssistant, true);
+  assert.equal(logStore.getState().logs.filter(l => l.event === "credentials.assistant.saved").length, 1);
+  assert.equal(useAssistant.getState().open, false);
+});
+
+test("点击我已登录后在保存前关闭抽屉，不留下会话绑定或迟到的凭据", { timeout: 5000 }, async () => {
+  const { operation } = await prepareManualPasswordLogin();
+  const held = holdStateReply(2);
+  const check = checkAssistantLogin();
+  const release = await held;
+  assert.equal(localStorage.getItem(bindingKey), null);
+  closeAssistantDrawer();
+  await assert.rejects(operation, /取消手动登录/);
+  assert.equal(await check, false);
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(globalThis.__browserCommittedAssistant, false);
+  assert.equal(localStorage.getItem(bindingKey), null);
+  assert.notEqual(useAssistant.getState().status, "ready");
+});
+
+for (const change of ["出现验证码", "登录态失效"]) {
+  test(`点我已登录后保存前${change}，继续等待有效登录`, { timeout: 5000 }, async () => {
+    const { operation } = await prepareManualPasswordLogin();
+    const held = holdStateReply();
+    const check = checkAssistantLogin();
+    const release = await held;
+    if (change === "出现验证码") fixture.verificationRequired = true;
+    else fixture.child.httpReady = false;
+    release();
+    assert.equal(await check, false);
+    assert.equal(globalThis.__browserCommittedAssistant, false);
+    assert.equal(localStorage.getItem(bindingKey), null);
+    assert.equal(useAssistant.getState().status, "manual");
+    assert.equal(useAssistant.getState().open, true);
+    fixture.verificationRequired = false;
+    fixture.child.httpReady = true;
+    assert.equal(await checkAssistantLogin(), true);
+    await operation;
+    assert.equal(localStorage.getItem(bindingKey), "account:user-a");
+    assert.equal(globalThis.__browserCommittedAssistant, change !== "出现验证码");
+  });
+}
+
+test("密码错误提示仍显示时立即重试，旧候选失效且新密码仍保存", async () => {
+  globalThis.__browserSaved = false;
+  globalThis.__browserRevision = undefined;
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  let submissions = 0;
+  fixture.onSubmit = () => {
+    submissions++;
+    if (submissions === 1) fixture.loginError = true;
+    else {
+      fixture.loginError = false;
+      setImmediate(() => fixture.loginSuccess());
+    }
+  };
+  const operation = ensureAssistantSession({ manual: true });
+  await waitForManualPage();
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) => item.data.type === "ready"); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "wrong-password";
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  for (let attempt = 0; attempt < 100 && !globalThis.__browserPreparedAssistant; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(globalThis.__browserCommittedAssistant, false);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(fixture.loginError, true);
+  fixture.loginForm.password.value = "correct-password";
+  fixture.child.document.emit("input", {
+    type: "input", isTrusted: true, target: fixture.loginForm.password,
+  });
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  for (let attempt = 0; attempt < 100 && submissions < 2; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  // 模拟没有捕获监听器时由登录页原生 click 提交，确保仍能检出漏存。
+  if (submissions < 2) fixture.onSubmit({
+    username: fixture.loginForm.username.value,
+    password: fixture.loginForm.password.value,
+  });
+  await operation;
+  for (let attempt = 0; attempt < 100 && !globalThis.__browserCommittedAssistant; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(submissions, 2);
+  assert.equal(globalThis.__browserPreparedAssistant.password, "correct-password");
+  assert.equal(globalThis.__browserCommittedAssistant, true);
+});
+
+test("密码密文准备晚于登录成功时仍在会话就绪后保存", async () => {
+  globalThis.__browserSaved = false;
+  globalThis.__browserRevision = undefined;
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  let releasePreparation;
+  const preparationStarted = Promise.withResolvers();
+  globalThis.__browserBeforePrepareAssistant = () => {
+    preparationStarted.resolve();
+    return new Promise((resolve) => { releasePreparation = resolve; });
+  };
+  const operation = ensureAssistantSession({ manual: true });
+  await waitForManualPage();
+  for (let attempt = 0; attempt < 100 && !fixture.replies.some((item) => item.data.type === "ready"); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  fixture.loginForm.username.value = "assistant-user";
+  fixture.loginForm.password.value = "assistant-password";
+  fixture.child.document.emit("click", {
+    type: "click", isTrusted: true, target: fixture.loginForm.button,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  await preparationStarted.promise;
+  await operation;
+  assert.equal(globalThis.__browserCommittedAssistant, false);
+  releasePreparation();
+  for (let attempt = 0; attempt < 100 && !globalThis.__browserCommittedAssistant; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(globalThis.__browserCommittedAssistant, true);
+});
+
 test("一次登录后出现验证提示立即转人工，验证码随后出现也不再次自动提交", async () => {
   fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
   let submissions = 0;
@@ -366,7 +686,9 @@ test("一次登录后出现验证提示立即转人工，验证码随后出现�
   assert.equal(submissions, 1);
   fixture.verificationMessage = "";
   fixture.verificationRequired = true;
+  assert.equal(useAssistant.getState().open, true);
   assert.equal(await checkAssistantLogin(), false);
+  assert.match(useAssistant.getState().message, /验证码或二次验证/);
   assert.equal(useAssistant.getState().open, true);
   assert.equal(submissions, 1);
   fixture.verificationRequired = false;
@@ -399,30 +721,33 @@ test("主动登录立即展开抽屉，保持人工输入与自动检测，不�
   const operation = ensureAssistantSession({ manual: true });
   assert.equal(useAssistant.getState().open, true);
   await opened;
+  fixture.loginForm.username.value = "fixture-user";
   assert.equal(await checkAssistantLogin(), false);
+  assert.match(useAssistant.getState().message, /尚未检测到登录成功/);
+  assert.equal(fixture.loginForm.username.value, "fixture-user");
+  assert.equal(fixture.reloads, 0);
   assert.equal(useAssistant.getState().open, true);
-  assert.equal(fixture.sent.filter((item) => item.data.request.action === "submitLogin").length, 0);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "submitLogin").length, 0);
   fixture.loginSuccess();
   await operation;
   assert.equal(useAssistant.getState().open, false);
   assert.equal(useAssistant.getState().status, "ready");
 });
 
-test("打开抽屉时已登录，自动校验当前账号并收起，无需回跳或手动确认", async () => {
+test("打开抽屉时已登录，自动绑定并收起", async () => {
   localStorage.removeItem(bindingKey);
   const page = fixture.child.document;
   const operation = ensureAssistantSession({ manual: true });
   assert.equal(useAssistant.getState().open, true);
   await operation;
   assert.equal(fixture.child.document, page);
-  assert.equal(fixture.child.identityReads, 1);
   assert.equal(localStorage.getItem(bindingKey), "account-a");
   assert.equal(useAssistant.getState().status, "ready");
   assert.equal(useAssistant.getState().open, false);
   assert.equal(fixture.loginClicks, 0);
 });
 
-test("同一文档延迟恢复登录态，自动检测不依赖 login-success 或我已登录按钮", async (t) => {
+test("同一文档延迟恢复登录态，自动检测不依赖 login-success", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   fixture.child.httpReady = false;
   const opened = waitForManualPage();
@@ -434,7 +759,6 @@ test("同一文档延迟恢复登录态，自动检测不依赖 login-success �
   await operation;
   assert.equal(useAssistant.getState().open, false);
   assert.equal(useAssistant.getState().status, "ready");
-  assert.equal(fixture.child.identityReads, 1);
   assert.equal(fixture.loginClicks, 0);
 });
 
@@ -444,7 +768,7 @@ test("主动登录刚展开就关闭时取消初始化，不再次弹出抽屉",
   cancelManualAssistantLogin();
   await assert.rejects(operation, /取消手动登录/);
   assert.equal(useAssistant.getState().open, false);
-  assert.equal(fixture.sent.length, 0);
+  assert.equal(fixture.sent.filter((item) => item.data.request).length, 0);
 });
 
 test("首次页面状态响应较慢时关闭抽屉，迟到响应不重新打开", async () => {
@@ -466,63 +790,14 @@ test("首次页面状态响应较慢时关闭抽屉，迟到响应不重新打�
   assert.equal(useAssistant.getState().open, false);
 });
 
-test("我已登录可检测同一页面恢复的会话，并合并同时触发的身份检查", async () => {
+test("同一页面恢复会话后自动收起登录抽屉", async () => {
   fixture.navigate("https://eaichat.ctyun.cn/chat/#/login");
   const opened = waitForManualPage();
   const operation = ensureAssistantSession({ manual: true });
   await opened;
   fixture.child.location.hash = "#/aichat";
   fixture.child.httpReady = true;
-  const checks = await Promise.all([checkAssistantLogin(), checkAssistantLogin()]);
-  assert.deepEqual(checks, [true, true]);
-  assert.equal(fixture.child.identityReads, 1);
-  assert.equal(useAssistant.getState().open, false);
   await operation;
-  assert.equal(fixture.child.identityReads, 1);
-});
-
-test("手动检查账号不一致时保留抽屉且不绑定会话", async () => {
-  localStorage.removeItem(bindingKey);
-  useAssistant.setState({ active: true, open: true });
-  fixture.child.tenantIds = ["other-tenant"];
-  await assert.rejects(checkAssistantLogin(), /账号不一致/);
-  assert.equal(useAssistant.getState().open, true);
-  assert.equal(localStorage.getItem(bindingKey), null);
-});
-
-test("检查期间关闭抽屉，迟到的身份结果不会确认登录", async () => {
-  localStorage.removeItem(bindingKey);
-  useAssistant.setState({ active: true, open: true });
-  let finish;
-  let announce;
-  const started = new Promise((resolve) => { announce = resolve; });
-  fixture.child.readIdentity = () => new Promise((resolve) => { finish = resolve; announce(); });
-  const check = checkAssistantLogin();
-  await started;
-  cancelManualAssistantLogin();
-  finish({ tenantIds: ["tenant-a"] });
-  assert.equal(await check, false);
-  assert.equal(useAssistant.getState().open, false);
-  assert.equal(localStorage.getItem(bindingKey), null);
-});
-
-test("刷新 iframe 会失效旧身份检查，并释放页面交互锁", async () => {
-  localStorage.removeItem(bindingKey);
-  useAssistant.setState({ active: true, open: true });
-  let finish;
-  let announce;
-  const started = new Promise((resolve) => { announce = resolve; });
-  fixture.child.readIdentity = () => new Promise((resolve) => { finish = resolve; announce(); });
-  const check = checkAssistantLogin();
-  await started;
-  await refreshAssistantFrame();
-  assert.equal(await check, false);
-  finish({ tenantIds: ["tenant-a"] });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(fixture.reloads, 1);
-  assert.equal(fixture.frame.inert, false);
-  assert.equal(useAssistant.getState().open, true);
-  assert.equal(localStorage.getItem(bindingKey), null);
 });
 
 test("浏览器用户关闭人工登录后停止等待", async () => {
@@ -560,7 +835,7 @@ test("状态探测期间主站账号变化时不会发送旧账号的对话", as
     emit(type, event);
   };
   await assert.rejects(doMission4(), /账号已变化/);
-  assert.equal(fixture.sent.filter((item) => item.data.request.action === "chat").length, 0);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "chat").length, 0);
 });
 
 test("Token 请求期间切换账号后，旧账号的鉴权回执不能触发新账号重登", async () => {
@@ -595,7 +870,7 @@ test("Token 用量先返回 401、任务列表后结束，聚合完成不能让�
   await ensureAssistantSession();
   pending.resolve({ data: { code: 0, data: [] } });
   await assert.rejects(load, /账号已变化/);
-  assert.ok(!fixture.sent.some((item) => item.data.request.action === "clearSession"));
+  assert.ok(!fixture.sent.some((item) => item.data.request?.action === "clearSession"));
   assert.equal(localStorage.getItem(bindingKey), "account-b");
   assert.equal(useAssistant.getState().status, "ready");
 });
@@ -618,6 +893,6 @@ test("旧账号的对话未完成时切换账号，迟到的失败只结束旧�
 test("普通检查期间收到两次强制重登请求，仍复位一次", async () => {
   await Promise.all([ensureAssistantSession(), ensureAssistantSession({ forceReset: true }),
     ensureAssistantSession({ forceReset: true })]);
-  assert.equal(fixture.sent.filter((item) => item.data.request.action === "clearSession").length, 1);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "clearSession").length, 1);
   assert.equal(fixture.loginClicks, 1);
 });

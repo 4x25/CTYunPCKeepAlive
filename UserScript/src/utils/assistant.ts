@@ -2,11 +2,14 @@ import dayjs from "dayjs";
 import useAssistant from "../hooks/useAssistant";
 import { createRunId, logger, normalizeLogValue, type LogContext, type LogValue, type TriggerSource } from "./logger";
 import { isElectronClient } from "./env";
-import { getCredentialStatus, getCurrentAccountId, loadCredentials } from "./credentials";
-import { setTimeout } from "./nativeFunctions";
-import { assertAssistantIdentity } from "./assistant-identity";
+import {
+  getCredentialStatus, getCurrentAccountId, loadCredentials, prepareAssistantCredentials, type Credentials,
+} from "./credentials";
+import { clearTimeout, setTimeout } from "./nativeFunctions";
 import { AssistantHttpError } from "./assistant-response";
-import { assistantFrameClient, disposeAssistantFrame } from "./assistant-bridge";
+import {
+  ASSISTANT_CREDENTIAL_CHANNEL, assistantFrameClient, disposeAssistantFrame, type AssistantCredentialMessage,
+} from "./assistant-bridge";
 import { styleAssistantLogin, type AssistantPageState } from "./assistant-page";
 import {
   ASSISTANT_FRAME_ID,
@@ -20,6 +23,30 @@ import {
 export { ASSISTANT_FRAME_ID } from "./assistant-auth";
 const SESSION_BINDING_KEY = "CTYunPCKeepAlive_ASSISTANT_SESSION";
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const MANUAL_CREDENTIAL_TTL = 120_000;
+
+interface CredentialCapture {
+  pageId: string;
+  challenge: string;
+  revision: string;
+  generation: number;
+  flight: LoginFlight;
+  privateKey: CryptoKey;
+  expiresAt: number;
+  ready: boolean;
+  processing: boolean;
+  attempt: number;
+  closing: boolean;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface PreparedAssistantCredential {
+  pageId: string;
+  challenge: string;
+  attempt: number;
+  commit: () => boolean;
+  expiresAt: number;
+}
 
 class AssistantError extends Error {
   cause?: LogValue;
@@ -46,28 +73,213 @@ interface LoginFlight {
   forceReset?: boolean;
   release?: () => void;
   manual?: boolean;
-  manualValidated?: boolean;
-  existingPageId?: string;
-  confirmPageId?: string;
+  finishManual?: () => void;
+  sessionReady?: boolean;
+  credentialCandidatePageId?: string;
+  saveOnReady?: PreparedAssistantCredential;
   cancelled?: boolean;
 }
 let accountGeneration = 0;
 let loginFlight: LoginFlight | null = null;
+let manualCheck: { flight: LoginFlight | null; explicit: boolean; controller: AbortController; promise: Promise<boolean> } | undefined;
 let verifiedPage: { pageId: string; revision: string } | undefined;
 let pendingSSO: { frame: HTMLIFrameElement; revision: string } | undefined;
-const CONFIRM_ACCOUNT = "请核对助手账号与主站一致后，点击「我已登录」";
 let missionFlight: { promise: Promise<void>; revision?: string; generation: number } | null = null;
 const interactionLocks = new Map<HTMLIFrameElement, number>();
 const guardedDocuments = new WeakSet<Document>();
-let manualCheckGeneration = 0;
-let manualCheck: { frame: HTMLIFrameElement; revision: string; promise: Promise<boolean> } | null = null;
+const credentialCaptures = new WeakMap<HTMLIFrameElement, CredentialCapture>();
+const credentialArms = new WeakMap<HTMLIFrameElement, Promise<void>>();
+
+const encodeBase64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const decodeBase64 = (text: string) => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+
+function clearCredentialCapture(frame: HTMLIFrameElement | null, challenge?: string, invalidateAttempt = true) {
+  if (!frame) return;
+  const capture = credentialCaptures.get(frame);
+  if (!capture) {
+    try {
+      frame.contentWindow?.postMessage({
+        channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "clear", pageId: "", challenge: "",
+      }, IAM_ORIGIN);
+    } catch { /* 导航期间 iframe 可能已经不可访问。 */ }
+    return;
+  }
+  if (challenge && capture.challenge !== challenge) return;
+  const flight = capture.flight;
+  const preserveLateCandidate = !invalidateAttempt && flight.sessionReady && !flight.cancelled &&
+    flight.revision === capture.revision && verifiedPage?.revision === capture.revision;
+  if (invalidateAttempt) {
+    capture.attempt++;
+    capture.processing = false;
+  } else if (preserveLateCandidate) {
+    capture.closing = true;
+  }
+  if (invalidateAttempt && flight?.revision === capture.revision && flight.saveOnReady?.challenge === capture.challenge) {
+    flight.saveOnReady = undefined;
+  }
+  if (!preserveLateCandidate) {
+    clearTimeout(capture.timer);
+    credentialCaptures.delete(frame);
+  }
+  try {
+    frame.contentWindow?.postMessage({
+      channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "clear", pageId: capture.pageId, challenge: capture.challenge,
+    }, IAM_ORIGIN);
+  } catch { /* 导航期间 iframe 可能已经不可访问。 */ }
+}
+
+async function armAssistantCredentialCapture(frame: HTMLIFrameElement, pageId: string, revision: string) {
+  const previous = credentialCaptures.get(frame);
+  if (previous?.pageId === pageId && previous.revision === revision && !previous.closing && Date.now() < previous.expiresAt) return;
+  if (previous) clearCredentialCapture(frame);
+  const generation = accountGeneration;
+  const pair = await crypto.subtle.generateKey({
+    name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256",
+  }, false, ["encrypt", "decrypt"]);
+  if (loginFlight?.cancelled || !loginFlight?.manual || loginFlight.revision !== revision ||
+    generation !== accountGeneration || client(frame).pageId !== pageId || !useAssistant.getState().open) return;
+  const challenge = crypto.randomUUID();
+  const capture: CredentialCapture = {
+    pageId, challenge, revision, generation, flight: loginFlight!, privateKey: pair.privateKey,
+    expiresAt: Date.now() + MANUAL_CREDENTIAL_TTL, ready: false, processing: false, attempt: 0, closing: false,
+    timer: undefined as unknown as ReturnType<typeof setTimeout>,
+  };
+  capture.timer = setTimeout(() => clearCredentialCapture(frame, challenge), MANUAL_CREDENTIAL_TTL);
+  (capture.timer as unknown as { unref?: () => void }).unref?.();
+  credentialCaptures.set(frame, capture);
+  const publicKey = await crypto.subtle.exportKey("spki", pair.publicKey);
+  if (credentialCaptures.get(frame) !== capture || client(frame).pageId !== pageId) {
+    clearCredentialCapture(frame, challenge);
+    return;
+  }
+  frame.contentWindow?.postMessage({
+    channel: ASSISTANT_CREDENTIAL_CHANNEL, type: "arm", pageId, challenge,
+    publicKey: encodeBase64(new Uint8Array(publicKey)),
+  }, IAM_ORIGIN);
+}
+
+function requestCredentialCapture(frame: HTMLIFrameElement, pageId: string, revision: string) {
+  const previous = credentialArms.get(frame);
+  if (previous) return previous;
+  const pending = armAssistantCredentialCapture(frame, pageId, revision).catch(() => {});
+  credentialArms.set(frame, pending);
+  void pending.finally(() => {
+    if (credentialArms.get(frame) === pending) credentialArms.delete(frame);
+  }).catch(() => {});
+  return pending;
+}
+
+async function receiveCredentialCandidate(frame: HTMLIFrameElement, data: AssistantCredentialMessage) {
+  if (data?.channel !== ASSISTANT_CREDENTIAL_CHANNEL) return;
+  const capture = credentialCaptures.get(frame);
+  if (!capture || data.pageId !== capture.pageId || data.challenge !== capture.challenge) return;
+  const flight = capture.flight;
+  const completed = flight.sessionReady && !flight.cancelled && flight.revision === capture.revision &&
+    verifiedPage?.revision === capture.revision && client(frame).pageId === verifiedPage.pageId;
+  if (capture.closing && data.type !== "candidate") return;
+  if (client(frame).pageId && client(frame).pageId !== capture.pageId && !completed) {
+    clearCredentialCapture(frame, capture.challenge);
+    return;
+  }
+  if (data.type === "cancel") {
+    clearCredentialCapture(frame, capture.challenge);
+    return;
+  }
+  if (data.type === "invalidate") {
+    if (!Number.isSafeInteger(data.attempt) || data.attempt! <= capture.attempt) return;
+    capture.attempt = data.attempt!;
+    capture.processing = false;
+    if (flight?.revision === capture.revision && flight.saveOnReady?.challenge === capture.challenge) {
+      flight.saveOnReady = undefined;
+    }
+    return;
+  }
+  if (data.type === "ready" && !capture.closing) {
+    capture.ready = true;
+    return;
+  }
+  if (data.type !== "candidate" || !Number.isSafeInteger(data.attempt) || data.attempt !== capture.attempt ||
+    !capture.ready || capture.processing || Date.now() >= capture.expiresAt ||
+    flight.cancelled || flight.revision !== capture.revision || (!completed && (loginFlight !== flight || !flight.manual)) ||
+    accountGeneration !== capture.generation || typeof data.wrappedKey !== "string" || data.wrappedKey.length > 1024 ||
+    typeof data.iv !== "string" || data.iv.length > 32 || typeof data.ciphertext !== "string" || data.ciphertext.length > 65_536) return;
+  capture.processing = true;
+  const revision = capture.revision;
+  const attempt = capture.attempt;
+  flight.credentialCandidatePageId = capture.pageId;
+  flight.saveOnReady = undefined;
+  const canUseAttempt = () => capture.attempt === attempt && !flight.cancelled &&
+    flight.generation === accountGeneration && flight.revision === revision && sessionIdentity() === revision &&
+    ((loginFlight === flight && flight.manual) ||
+      (flight.sessionReady && verifiedPage?.revision === revision && verifiedPage.pageId === client(frame).pageId));
+  let credentials: Credentials | undefined;
+  try {
+    const rawKey = await crypto.subtle.decrypt({ name: "RSA-OAEP" }, capture.privateKey, decodeBase64(data.wrappedKey));
+    const key = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]);
+    const plaintext = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: decodeBase64(data.iv), additionalData: new TextEncoder().encode(capture.challenge) },
+      key, decodeBase64(data.ciphertext),
+    );
+    credentials = JSON.parse(new TextDecoder().decode(plaintext)) as Credentials;
+    if (!credentials || typeof credentials.username !== "string" || !credentials.username.trim() ||
+      credentials.username.length > 320 || typeof credentials.password !== "string" || !credentials.password ||
+      credentials.password.length > 4096 || accountGeneration !== capture.generation || !capture.ready || !canUseAttempt()) return;
+    const commit = await prepareAssistantCredentials(credentials);
+    if (accountGeneration !== capture.generation || Date.now() >= capture.expiresAt || !canUseAttempt()) return;
+    const prepared = { pageId: capture.pageId, challenge: capture.challenge, attempt, commit, expiresAt: capture.expiresAt };
+    flight.saveOnReady = prepared;
+    flight.credentialCandidatePageId = undefined;
+    if (flight.sessionReady) {
+      // 加密晚于登录完成时，重新确认当前文档仍已登录且无需验证。
+      const ctx = await client(frame).call({ action: "state" }).catch(() => null);
+      commitPreparedAssistantCredentials(frame, flight, prepared, ctx);
+    }
+  } catch {
+    if (canUseAttempt()) {
+      logger.warn("assistant", "credentials.assistant.prepare.failed", "云智助手登录凭据准备失败，当前登录仍可继续");
+    }
+  } finally {
+    if (credentials && typeof credentials === "object" && typeof credentials.password === "string") {
+      credentials.password = "";
+    }
+    if (capture.attempt === attempt) capture.processing = false;
+    if (flight.credentialCandidatePageId === capture.pageId) {
+      flight.credentialCandidatePageId = undefined;
+    }
+  }
+}
+
+function commitPreparedAssistantCredentials(
+  frame: HTMLIFrameElement,
+  flight: LoginFlight,
+  prepared: PreparedAssistantCredential,
+  ctx: AssistantPageState | null,
+) {
+  if (flight.saveOnReady !== prepared) return;
+  flight.saveOnReady = undefined;
+  const revision = flight.revision;
+  const capture = credentialCaptures.get(frame);
+  if (!ctx || !isSessionReady(ctx) || ctx.pageId !== verifiedPage?.pageId || client(frame).pageId !== ctx.pageId ||
+    !revision || flight.cancelled || !flight.sessionReady || flight.generation !== accountGeneration ||
+    !location.hash.startsWith("#/desktop-list") || sessionIdentity() !== revision || verifiedPage.revision !== revision ||
+    !capture || capture.challenge !== prepared.challenge || capture.attempt !== prepared.attempt ||
+    Date.now() >= prepared.expiresAt) return;
+  try {
+    if (prepared.commit()) logger.info("assistant", "credentials.assistant.saved", "云智助手密码登录凭据已在主站加密保存");
+    else logger.warn("assistant", "credentials.assistant.save.stale", "登录状态已变化，云智助手凭据未保存");
+  } catch {
+    logger.warn("assistant", "credentials.assistant.save.failed", "云智助手凭据加密保存失败，当前登录仍可继续");
+  }
+}
 
 function getFrame() {
   return document.getElementById(ASSISTANT_FRAME_ID) as HTMLIFrameElement | null;
 }
 
 function client(frame: HTMLIFrameElement) {
-  return assistantFrameClient(frame, isElectronClient);
+  const bridge = assistantFrameClient(frame, isElectronClient);
+  if (isElectronClient) bridge.onCredential = (message) => { void receiveCredentialCandidate(frame, message); };
+  return bridge;
 }
 
 function guardInteractions(frame: HTMLIFrameElement, doc: Document) {
@@ -109,7 +321,7 @@ async function context(frame: HTMLIFrameElement) {
 }
 
 function isSessionReady(ctx: AssistantPageState): boolean {
-  return ctx.sessionReady;
+  return ctx.sessionReady && !ctx.verificationRequired;
 }
 
 async function waitFor<T>(read: () => T | null | false | Promise<T | null | false>, message: string, timeout = 45_000): Promise<T> {
@@ -137,78 +349,137 @@ function sessionIdentity(): string | undefined {
   return accountId ? `account:${accountId}` : undefined;
 }
 
-function bindAssistantPage(pageId: string, revision: string) {
+function bindAssistantPage(frame: HTMLIFrameElement, ctx: AssistantPageState, revision: string) {
   assertCredentialRevision(revision);
   localStorage.setItem(SESSION_BINDING_KEY, revision);
-  verifiedPage = { pageId, revision };
+  verifiedPage = { pageId: ctx.pageId, revision };
+  if (!loginFlight) return;
+  loginFlight.sessionReady = true;
+  if (loginFlight.saveOnReady) commitPreparedAssistantCredentials(frame, loginFlight, loginFlight.saveOnReady, ctx);
 }
 
 function assertVerifiedPage(pageId: string, revision: string) {
   assertCredentialRevision(revision);
   if (verifiedPage?.pageId !== pageId || verifiedPage.revision !== revision) {
-    throw new AssistantError("助手页面已变化，请重新核验登录状态");
+    throw new AssistantError("助手页面已变化，请重新登录");
   }
+}
+
+function stopManualCheck() {
+  manualCheck?.controller.abort();
+  manualCheck = undefined;
 }
 
 export function cancelManualAssistantLogin() {
+  stopManualCheck();
   pendingSSO = undefined;
-  manualCheckGeneration++;
-  if (loginFlight?.manual) loginFlight.cancelled = true;
-  useAssistant.setState({ open: false });
+  clearCredentialCapture(getFrame());
+  if (loginFlight?.manual) {
+    loginFlight.cancelled = true;
+    loginFlight.saveOnReady = undefined;
+    loginFlight.finishManual?.();
+  }
+  useAssistant.setState({ open: false, debugOpen: false });
 }
 
-async function confirmManualLogin(frame: HTMLIFrameElement, revision: string, explicit = false): Promise<boolean> {
-  assertCredentialRevision(revision);
-  if (interactionLocks.has(frame)) return false;
-  if (manualCheck?.frame === frame && manualCheck.revision === revision) return manualCheck.promise;
-  const generation = manualCheckGeneration;
+export function closeAssistantDrawer() {
+  if (useAssistant.getState().open) return cancelManualAssistantLogin();
+  stopManualCheck();
+  useAssistant.setState({ debugOpen: false });
+}
+
+async function readManualState(frame: HTMLIFrameElement, explicit: boolean, current: () => boolean, signal: AbortSignal) {
+  const bridge = client(frame);
+  const ctx = await bridge.call({ action: "state" });
+  // 工作台已打开但 SDK 没有恢复时，手动操作可重建一次文档。保留登录表单和验证现场。
+  if (!explicit || !ctx || ctx.sessionReady || ctx.verificationRequired || ctx.loginFormReady ||
+    ctx.origin !== ASSISTANT_ORIGIN || !isAssistantWorkspace(ctx.hash) ||
+    (ctx.loginEntryReady && !ctx.initializationError) || !current() || bridge.pageId !== ctx.pageId) return ctx;
+  useAssistant.setState({ message: "正在重新加载云智助手工作台并检查登录状态…" });
+  // Electron 发起重载后立即返回。用新文档的 load 唤醒检查，定时器只负责兜底超时。
+  await new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      frame.removeEventListener("load", finish);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 5_000);
+    frame.addEventListener("load", finish);
+    signal.addEventListener("abort", finish);
+    void bridge.reload().catch(finish);
+  });
+  if (!current()) return null;
+  const next = await bridge.call({ action: "state" });
+  return next?.pageId !== ctx.pageId ? next : null;
+}
+
+function checkManualLogin(frame: HTMLIFrameElement, revision: string, explicit: boolean): Promise<boolean> {
   const flight = loginFlight;
-  const check = { frame, revision, promise: Promise.resolve(false) };
-  check.promise = (async () => {
-    const ctx = await client(frame).call({ action: "state" });
-    if (!ctx || !isSessionReady(ctx) || ctx.verificationRequired) return false;
-    if (!explicit && flight?.confirmPageId === ctx.pageId) return false;
-    const identity = await client(frame).call({ action: "identity" }, ctx.pageId);
-    assertAssistantIdentity(identity);
+  if (interactionLocks.has(frame) || (flight && !flight.finishManual)) return Promise.resolve(false);
+  // 点击可以抢先发起新探测；连点和后续轮询共用同一结果。
+  if (manualCheck?.flight === flight && (!explicit || manualCheck.explicit)) {
+    return manualCheck.promise;
+  }
+  stopManualCheck();
+  const check = { flight, explicit, controller: new AbortController(), promise: Promise.resolve(false) };
+  manualCheck = check;
+  const { signal } = check.controller;
+  const current = () => manualCheck === check && loginFlight === flight && !flight?.cancelled &&
+    getFrame() === frame && !interactionLocks.has(frame) &&
+    (useAssistant.getState().open || useAssistant.getState().debugOpen) &&
+    location.hash.startsWith("#/desktop-list") && sessionIdentity() === revision;
+  const run = async () => {
     assertCredentialRevision(revision);
-    if (generation !== manualCheckGeneration || loginFlight !== flight ||
-      flight?.cancelled || client(frame).pageId !== ctx.pageId) return false;
-    if (!useAssistant.getState().open && !useAssistant.getState().debugOpen) return false;
-    if (!explicit && !identity.userId && flight?.existingPageId === ctx.pageId) {
-      flight.confirmPageId = ctx.pageId;
-      useAssistant.setState({ message: CONFIRM_ACCOUNT });
+    if (!current()) return false;
+    let ctx = await readManualState(frame, explicit, current, signal).catch(() => null);
+    if (!current()) return false;
+    // 保存密码前再检查一次，所有异步检查通过后才同步绑定页面、提交密文并收起抽屉。
+    if (flight?.saveOnReady && ctx && isSessionReady(ctx) && client(frame).pageId === ctx.pageId) {
+      const pageId = ctx.pageId;
+      ctx = await client(frame).call({ action: "state" }).catch(() => null);
+      if (!current() || (ctx && ctx.pageId !== pageId)) return false;
+    }
+    if (ctx?.verificationRequired) clearCredentialCapture(frame);
+    else if (flight && ctx?.origin === IAM_ORIGIN && ctx.loginFormReady) requestCredentialCapture(frame, ctx.pageId, revision);
+    if (!ctx || ctx.pageId !== client(frame).pageId || !isSessionReady(ctx)) {
+      if (explicit) {
+        const message = ctx?.verificationRequired ? "请先完成验证码或二次验证。"
+          : !ctx || ctx.initializationError ? "助手页面暂时无法读取登录状态，请点「刷新」后重试。"
+          : "尚未检测到登录成功，请完成登录后再试。";
+        useAssistant.setState({ message });
+      }
       return false;
     }
-    bindAssistantPage(ctx.pageId, revision);
-    if (flight?.manual) flight.manualValidated = true;
+    bindAssistantPage(frame, ctx, revision);
     useAssistant.setState({ status: "ready", message: "", open: false, debugOpen: false });
     logger.info("assistant", "assistant.login.manual_succeeded", "人工登录成功，登录页已自动收起", flight?.context);
+    flight?.finishManual?.();
     return true;
-  })().catch((error) => {
-    if (generation !== manualCheckGeneration || loginFlight !== flight || flight?.cancelled) return false;
-    throw error;
-  }).finally(() => { if (manualCheck === check) manualCheck = null; });
-  manualCheck = check;
+  };
+  const cancelled = new Promise<false>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true }));
+  check.promise = Promise.race([run(), cancelled]).finally(() => {
+    if (manualCheck === check) manualCheck = undefined;
+  });
   return check.promise;
 }
 
-/** 抽屉中的“我已登录”与自动检测共用身份校验，单次检查也可识别同一页面恢复的会话。 */
-export async function checkAssistantLogin(): Promise<boolean> {
+/** 「我已登录」直接唤醒原任务，不依赖下一轮定时检测。 */
+export function checkAssistantLogin(): Promise<boolean> {
   const frame = getFrame();
   const revision = sessionIdentity();
-  if (!frame || !revision) throw new AssistantError("请先登录天翼云电脑并打开助手");
-  const ready = await confirmManualLogin(frame, revision, true);
-  if (!ready && (useAssistant.getState().open || useAssistant.getState().debugOpen)) {
-    useAssistant.setState({ message: "尚未检测到登录成功，请完成登录后再试" });
-  }
-  return ready;
+  if (!frame || !revision) return Promise.reject(new AssistantError("请先登录天翼云电脑并打开助手"));
+  if (loginFlight && loginFlight.revision !== revision) return Promise.resolve(false);
+  return checkManualLogin(frame, revision, true);
 }
 
 /** 手动刷新当前 iframe；接收端无响应时回到助手入口，让用户恢复登录页面。 */
 export async function refreshAssistantFrame(): Promise<void> {
   const frame = getFrame();
   if (!frame) throw new AssistantError("助手页面尚未创建");
-  manualCheckGeneration++;
+  stopManualCheck();
+  clearCredentialCapture(frame);
+  if (loginFlight) loginFlight.saveOnReady = undefined;
   const release = lockInteractions(frame);
   try {
     const ctx = await client(frame).call({ action: "state" });
@@ -221,6 +492,9 @@ export async function refreshAssistantFrame(): Promise<void> {
 
 export function handleAssistantMessage(event: MessageEvent) {
   const frame = getFrame();
+  if (frame && event.source === frame.contentWindow && event.origin === IAM_ORIGIN) {
+    void receiveCredentialCandidate(frame, event.data);
+  }
   if (
     !frame || event.source !== frame.contentWindow || event.origin !== IAM_ORIGIN ||
     event.data?.eventType !== "login-success"
@@ -235,14 +509,16 @@ export function handleAssistantMessage(event: MessageEvent) {
     (loginFlight && (loginFlight.cancelled || loginFlight.revision !== revision))) return;
   const resume = !loginFlight && pendingSSO?.frame === frame && pendingSSO.revision === revision;
   if (loginFlight?.submittedPageId && loginFlight.submittedPageId === client(frame).pageId) {
-    loginFlight.confirmedRevision = loginFlight.revision;
+    if (!loginFlight.manual || (event.isTrusted && new URL(returnUrl).origin === ASSISTANT_ORIGIN)) {
+      loginFlight.confirmedRevision = loginFlight.revision;
+    }
   } else if (loginFlight && !loginFlight.manual) {
-    // 官方统一认证可能直接回跳。账号核验通过前，回跳只代表需要等待页面就绪。
+    // 官方统一认证可能直接回跳，回跳后继续等待页面恢复。
     loginFlight.returningFromSSO = true;
   } else if (!loginFlight && !resume) {
     if (!useAssistant.getState().debugOpen) return;
     localStorage.removeItem(SESSION_BINDING_KEY);
-    useAssistant.setState({ status: "idle", message: "助手登录已变化，下次任务将重新核验账号" });
+    useAssistant.setState({ status: "idle", message: "助手登录已变化，下次任务将重新登录" });
     logger.info("assistant", "assistant.account.unbound", "检测到助手手动登录，已失效原账号绑定");
   }
   // 回跳地址携带一次性登录票据，只用于导航，不输出到日志。
@@ -276,22 +552,26 @@ export async function styleAssistantFrame() {
 }
 
 export function releaseAssistantFrame() {
+  stopManualCheck();
   pendingSSO = undefined;
+  clearCredentialCapture(getFrame());
+  if (loginFlight?.manual) cancelManualAssistantLogin();
   const frame = getFrame();
   if (frame) disposeAssistantFrame(frame);
 }
 
 export function invalidateAssistantAccount() {
   accountGeneration++;
+  clearCredentialCapture(getFrame());
   verifiedPage = undefined;
   localStorage.removeItem(SESSION_BINDING_KEY);
   cancelManualAssistantLogin();
   if (loginFlight) loginFlight.cancelled = true;
   useAssistant.setState({ status: "idle", message: "", debugOpen: false });
-  logger.info("assistant", "assistant.account.changed", "主站认证状态已变化，需重新核验助手账号");
+  logger.info("assistant", "assistant.account.changed", "主站认证状态已变化，需重新登录云智助手");
 }
 
-/** 失效绑定后需要重新核验；明确的鉴权失败由调用方请求强制重登。 */
+/** 失效绑定后需要重新登录；明确的鉴权失败由调用方请求强制重登。 */
 export function invalidateAssistantSession() {
   verifiedPage = undefined;
   localStorage.removeItem(SESSION_BINDING_KEY);
@@ -317,13 +597,19 @@ export function captureAssistantAccount() {
 }
 
 async function submitAssistantLogin(frame: HTMLIFrameElement, pageId: string, revision: string) {
-  const credentials = await loadCredentials();
-  assertCredentialRevision(revision);
-  if (!credentials || credentials.revision !== revision || client(frame).pageId !== pageId) {
-    throw new AssistantError("登录凭据或助手页面已变化，请重新执行任务");
-  }
+  const preferred = getCredentialStatus("assistant").revision;
+  const assistant = preferred ? await loadCredentials("assistant").catch(() => {
+    logger.warn("assistant", "credentials.assistant.unavailable", "助手凭据无法解密，尝试主站凭据");
+    return null;
+  }) : null;
+  const credentials = assistant ?? await loadCredentials();
+  if (!credentials) throw new AssistantError("请重新设置云智助手自动登录");
   try {
-    return await client(frame).call({ action: "submitLogin", credentials }, pageId);
+    assertCredentialRevision(revision);
+    if (getCredentialStatus("assistant").revision !== preferred || credentials.revision !== (assistant ? preferred : revision) ||
+      client(frame).pageId !== pageId) throw new AssistantError("登录凭据或助手页面已变化，请重新执行任务");
+    const { username, password } = credentials;
+    return await client(frame).call({ action: "submitLogin", credentials: { username, password } }, pageId);
   } finally {
     credentials.password = "";
   }
@@ -390,7 +676,7 @@ async function loginAssistant(
     logger.info("assistant", "assistant.account.reset", "助手鉴权已失效，重新进行统一登录", logContext);
     await resetAssistantSession(frame, revision);
   } else if (rebinding) {
-    logger.info("assistant", "assistant.account.rebind", "正在核验已有的云智助手登录", logContext);
+    logger.info("assistant", "assistant.account.rebind", "正在恢复已有的云智助手登录", logContext);
   }
   if (refresh && !forceReset && !rebinding && !recovering) {
     const current = await context(frame);
@@ -417,7 +703,7 @@ async function loginAssistant(
     else unavailableResponses++;
     const confirmed = loginFlight?.confirmedRevision === revision || Boolean(loginFlight?.returningFromSSO);
     const step = !ctx ? "等待助手页面响应"
-      : isSessionReady(ctx) ? "核验助手会话"
+      : isSessionReady(ctx) ? "确认助手会话已就绪"
       : confirmed ? "等待助手恢复登录态"
       : ctx.origin === IAM_ORIGIN
         ? submitted.has(ctx.pageId) ? "等待统一登录成功回跳"
@@ -445,27 +731,7 @@ async function loginAssistant(
       throw new ManualLoginRequiredError("云智助手需要验证码或二次验证，请手动完成登录");
     }
     if (isSessionReady(ctx)) {
-      // 持久化的绑定只记录上次核验结果。新文档可能已在其他标签页切换了账号。
-      if (rebinding || verifiedPage?.pageId !== ctx.pageId || verifiedPage.revision !== revision ||
-        loginFlight?.returningFromSSO || clicked.size || performedLogin) {
-        const identity = await client(frame).call({ action: "identity" }, ctx.pageId).catch((error) => {
-          throw new AssistantError("云智助手账号核验暂不可用，请重试", error);
-        });
-        assertCredentialRevision(revision);
-        if (client(frame).pageId !== ctx.pageId) throw new AssistantError("助手页面已变化，请重试");
-        try {
-          assertAssistantIdentity(identity);
-        } catch (error) {
-          localStorage.removeItem(SESSION_BINDING_KEY);
-          throw new ManualLoginRequiredError("无法确认云智助手与主站为同一账号，请手动登录", error);
-        }
-        // 同租户可能有多个用户。无用户标识的新绑定需要本次受控登录或用户显式确认。
-        if (!identity.userId && rebinding && loginFlight?.confirmedRevision !== revision) {
-          throw new ManualLoginRequiredError(CONFIRM_ACCOUNT);
-        }
-        logger.info("assistant", "assistant.identity.verified", "云智助手账号核验通过", logContext);
-      }
-      bindAssistantPage(ctx.pageId, revision);
+      bindAssistantPage(frame, ctx, revision);
       useAssistant.setState({ status: "ready", message: "", open: false });
       logger[performedLogin ? "info" : "debug"](
         "assistant",
@@ -493,8 +759,8 @@ async function loginAssistant(
     } else if (ctx.origin === IAM_ORIGIN) {
       if (isElectronClient) styleAssistantLogin(frame.contentWindow!);
       if (ctx.loginFormReady && !submitted.has(ctx.pageId)) {
-        if (!getCredentialStatus().saved) {
-          throw new ManualLoginRequiredError("统一登录需要确认，请使用当前账号登录云智助手");
+        if (!getCredentialStatus("assistant").saved && !getCredentialStatus().saved) {
+          throw new ManualLoginRequiredError("统一登录需要人工登录，请完成云智助手登录");
         }
         submitted.add(ctx.pageId);
         if (loginFlight) loginFlight.submittedPageId = ctx.pageId;
@@ -538,10 +804,6 @@ async function waitForManualLogin(flight: LoginFlight, reason: ManualLoginRequir
   const revision = flight.revision;
   if (!frame || !revision) throw reason;
   assertCredentialRevision(revision);
-  const initial = await client(frame).call({ action: "state" });
-  if (initial?.sessionReady && localStorage.getItem(SESSION_BINDING_KEY) !== revision) {
-    flight.existingPageId = initial.pageId;
-  }
   if (flight.cancelled) throw new AssistantError("已取消手动登录");
   flight.release?.();
   flight.release = undefined;
@@ -554,42 +816,30 @@ async function waitForManualLogin(flight: LoginFlight, reason: ManualLoginRequir
   flight.manual = true;
   useAssistant.setState({
     active: true, open: true, busy: false, status: "manual",
-    message: flight.existingPageId ? CONFIRM_ACCOUNT : `${reason.message}。请使用当前天翼云电脑账号登录，完成后将自动继续。`,
+    message: `${reason.message}。登录后将自动继续；若页面未收起，请点「我已登录」。`,
   });
   logger.warn("assistant", "assistant.login.manual_required", "自动登录需要人工介入", {
     ...flight.context, reason: reason.message,
   });
-  let identityRejected = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    while (true) {
-      if (flight.cancelled) throw new AssistantError("已取消手动登录");
-      assertCredentialRevision(revision);
-      if (flight.manualValidated) return;
-      const ctx = await client(frame).call({ action: "state" });
-      assertCredentialRevision(revision);
-      if (ctx && isSessionReady(ctx) && !ctx.verificationRequired && ctx.pageId !== flight.confirmPageId) {
-        try {
-          if (!await confirmManualLogin(frame, revision)) { await delay(500); continue; }
-        } catch (error) {
-          if (identityRejected) { await delay(500); continue; }
-          identityRejected = true;
-          const message = error instanceof Error ? error.message : "无法确认云智助手登录账号";
-          useAssistant.setState({ message: `${message}，请重新登录` });
-          logger.warn("assistant", "assistant.login.identity_rejected", "人工登录的助手账号与主站不一致", {
-            ...flight.context, reason: message,
-          });
-          assertCredentialRevision(revision);
-          await resetAssistantSession(frame, revision);
-          continue;
-        }
-        identityRejected = false;
-        assertCredentialRevision(revision);
-        return;
-      }
-      await delay(500);
-    }
+    await new Promise<void>((resolve, reject) => {
+      flight.finishManual = resolve;
+      const poll = () => {
+        void checkManualLogin(frame, revision, false).then((ready) => {
+          if (!ready && flight.finishManual && !flight.cancelled) timer = setTimeout(poll, 500);
+        }, reject);
+      };
+      poll();
+    });
+    if (flight.cancelled) throw new AssistantError("已取消手动登录");
+    assertCredentialRevision(revision);
   } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    flight.finishManual = undefined;
+    if (manualCheck?.flight === flight) stopManualCheck();
     flight.manual = false;
+    clearCredentialCapture(frame, undefined, !flight.sessionReady);
     if (loginFlight === flight) useAssistant.setState({ open: false });
   }
 }
@@ -613,7 +863,7 @@ export function ensureAssistantSession(options: {
   if (options.manual) {
     useAssistant.setState({
       active: true, open: true, debugOpen: false,
-      message: "请使用当前天翼云电脑账号登录，完成后将自动继续。",
+      message: "请登录云智助手，完成后将自动继续。",
     });
   }
   if (loginFlight) {
@@ -675,9 +925,8 @@ export function ensureAssistantSession(options: {
         if (flight.silent) {
           const frame = getFrame();
           if (frame && flight.revision) pendingSSO = { frame, revision: flight.revision };
-          const message = error.message === CONFIRM_ACCOUNT ? "检测到已有助手登录，请打开助手核对当前账号" : error.message;
-          useAssistant.setState({ status: "manual", message, open: false });
-          logger.info("assistant", "assistant.login.pending", "云智助手需要用户确认登录", {
+          useAssistant.setState({ status: "manual", message: error.message, open: false });
+          logger.info("assistant", "assistant.login.pending", "云智助手需要用户登录", {
             ...flight.context, reason: error.message,
           });
           throw error;
@@ -698,6 +947,7 @@ export function ensureAssistantSession(options: {
       throw safeError;
     })
     .finally(() => {
+      clearCredentialCapture(getFrame(), undefined, !flight.sessionReady);
       flight.release?.();
       if (loginFlight === flight) loginFlight = null;
     });

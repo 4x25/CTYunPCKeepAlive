@@ -11,7 +11,7 @@ registerHooks({
     if (context.parentURL?.endsWith("/src/utils/assistant.ts")) {
       const stubs = {
         "./env": "export const isElectronClient = true;",
-        "./nativeFunctions": "export const setTimeout = (...args) => globalThis.setTimeout(...args);",
+        "./nativeFunctions": "export const setTimeout = (...args) => globalThis.setTimeout(...args); export const clearTimeout = (...args) => globalThis.clearTimeout(...args);",
       };
       if (stubs[specifier]) {
         return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };

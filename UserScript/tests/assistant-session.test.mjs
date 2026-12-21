@@ -8,16 +8,12 @@ registerHooks({
       const stubs = {
         "./env": "export const isElectronClient = true;",
         "./credentials": `export const getCredentialStatus = () => ({ saved: Boolean(globalThis.__assistantSessionTest.revision), revision: globalThis.__assistantSessionTest.revision });
-          export const getCurrentAccountId = () => globalThis.__assistantSessionTest.accountId;
-          export const loadCredentials = async () => {
-            if (globalThis.__assistantSessionTest.decryptionError) throw new Error("fixture decryption failed");
-            return { username: "fixture-user", password: "fixture-password", revision: globalThis.__assistantSessionTest.revision };
-          };`,
-        "./assistant-identity": `export const readAssistantIdentity = async () => ({ tenantIds: [globalThis.__assistantSessionTest.assistantTenantId] });
-          export const assertAssistantIdentity = (identity) => {
-            const tenantId = JSON.parse(localStorage.getItem("authData") || "null")?.tenantId;
-            if (!tenantId || !identity.tenantIds.includes(String(tenantId))) throw new Error("fixture identity mismatch");
-          };`,
+           export const getCurrentAccountId = () => globalThis.__assistantSessionTest.accountId;
+           export const loadCredentials = async () => {
+             if (globalThis.__assistantSessionTest.decryptionError) throw new Error("fixture decryption failed");
+             return { username: "fixture-user", password: "fixture-password", revision: globalThis.__assistantSessionTest.revision };
+           };
+           export const prepareAssistantCredentials = async () => () => true;`,
         "./assistant-http": `import { AssistantHttpError } from ${JSON.stringify(new URL("../src/utils/assistant-response.ts", import.meta.url).href)};
           export const isAssistantHttpReady = (win) => win.document.fixtureSessionReady;
           export const requestAssistantJson = async () => ({});
@@ -29,7 +25,7 @@ registerHooks({
             if (receipt.status === 401) throw new AssistantHttpError("unauthorized", "登录失效", 401, true);
             return { status: receipt.status, text: "fixture reply", finishReason: "stop", format: "sse", eventCount: 2 };
           }`,
-        "./nativeFunctions": "export const setTimeout = (...args) => globalThis.setTimeout(...args);",
+        "./nativeFunctions": "export const setTimeout = (...args) => globalThis.setTimeout(...args); export const clearTimeout = (...args) => globalThis.clearTimeout(...args);",
       };
       if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
     }
@@ -39,7 +35,9 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { doMission4, ensureAssistantSession, handleAssistantMessage, cancelManualAssistantLogin } = await import("../src/utils/assistant.ts");
+const {
+  doMission4, ensureAssistantSession, handleAssistantMessage, cancelManualAssistantLogin, checkAssistantLogin,
+} = await import("../src/utils/assistant.ts");
 const { default: useAssistant } = await import("../src/hooks/useAssistant.ts");
 const originals = new Map(["document", "location", "localStorage"].map((key) => [key, globalThis[key]]));
 const bindingKey = "CTYunPCKeepAlive_ASSISTANT_SESSION";
@@ -61,7 +59,7 @@ beforeEach((t) => {
   const waiting = [];
   let sequence = 0;
   runtime = {
-    revision: "account-a", accountId: "user-a", assistantTenantId: "tenant-a", decryptionError: false, sent: [], loginClicks: 0, reloads: 0,
+    revision: "account-a", accountId: "user-a", decryptionError: false, sent: [], loginClicks: 0, reloads: 0,
     observe() {
       const id = String(++sequence);
       let resolve;
@@ -127,7 +125,9 @@ beforeEach((t) => {
     win.location.href = url;
     runtime.document = makeDocument(url.includes("#/login"));
   };
-  const frame = { contentWindow: win, get contentDocument() { return runtime.document; } };
+  const frame = new EventTarget();
+  frame.contentWindow = win;
+  Object.defineProperty(frame, "contentDocument", { get: () => runtime.document });
   runtime.frame = frame;
   runtime.submit = () => {
     handleAssistantMessage({
@@ -139,7 +139,6 @@ beforeEach((t) => {
   globalThis.document = { getElementById: () => frame };
   globalThis.__assistantSessionTest = runtime;
 });
-
 afterEach(() => {
   for (const [key, value] of originals) {
     if (value === undefined) delete globalThis[key];
@@ -299,6 +298,47 @@ test("同一页面完成人工验证后自动隐藏", { timeout: 3000 }, async (
   assert.equal(runtime.document, doc);
 });
 
+test("Electron 点我已登录会保留未完成的验证，同页验证通过后立即恢复", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  localStorage.removeItem(bindingKey);
+  const doc = runtime.document;
+  const original = doc.querySelectorAll;
+  doc.querySelectorAll = (selector) => selector.includes("one-time-code")
+    ? [{ ownerDocument: doc, getClientRects: () => [{}] }] : original(selector);
+  const operation = ensureAssistantSession();
+  await waitForManualPage();
+  assert.equal(await checkAssistantLogin(), false);
+  assert.equal(localStorage.getItem(bindingKey), null);
+  assert.equal(useAssistant.getState().open, true);
+  doc.querySelectorAll = original;
+  assert.equal(await checkAssistantLogin(), true);
+  await operation;
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+  assert.equal(runtime.reloads, 0);
+  assert.equal(useAssistant.getState().open, false);
+});
+
+test("Electron 定时器暂停时点我已登录，异步重载完成即可继续", { timeout: 3000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  localStorage.removeItem(bindingKey);
+  runtime.document.fixtureSessionReady = false;
+  runtime.win.location.reload = () => {
+    runtime.reloads++;
+    setImmediate(() => {
+      runtime.document = runtime.makeDocument();
+      runtime.frame.dispatchEvent(new Event("load"));
+    });
+  };
+  const operation = ensureAssistantSession({ manual: true });
+  await waitForManualPage();
+  await flush();
+  assert.equal(await checkAssistantLogin(), true);
+  await operation;
+  assert.equal(runtime.reloads, 1);
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+  assert.equal(useAssistant.getState().open, false);
+});
+
 test("用户关闭人工登录页后停止等待，不重新弹出", { timeout: 3000 }, async () => {
   prepareManualLogin();
   const ready = waitForManualPage();
@@ -320,37 +360,4 @@ test("人工登录期间主站账号变化会停止旧流程并隐藏页面", { 
   await assert.rejects(operation, /账号已变化/);
   assert.equal(useAssistant.getState().open, false);
   assert.notEqual(localStorage.getItem(bindingKey), "account-b");
-});
-
-test("人工登录的助手账号与主站不一致时重置登录，完成后自动收起", { timeout: 5000 }, async () => {
-  runtime.win.location.replace = (url) => {
-    if (url.includes("/cas/logout")) {
-      runtime.win.location.href = "https://eaichat.ctyun.cn/chat/#/login";
-      runtime.document = runtime.makeDocument(true);
-    } else {
-      runtime.win.location.href = url;
-      runtime.document = runtime.makeDocument();
-    }
-  };
-  runtime.assistantTenantId = "tenant-b";
-  prepareManualLogin();
-  const ready = waitForManualPage();
-  const operation = ensureAssistantSession();
-  await ready;
-  runtime.win.location.href = "https://eaichat.ctyun.cn/chat/#/aichat";
-  runtime.document = runtime.makeDocument();
-  await new Promise((resolve) => {
-    const timer = setInterval(() => {
-      if (runtime.win.location.href.startsWith("https://eaichat.ctyun.cn/chat/") &&
-        runtime.win.location.hash.startsWith("#/login")) {
-        clearInterval(timer);
-        resolve();
-      }
-    }, 20);
-  });
-  runtime.assistantTenantId = "tenant-a";
-  runtime.submit();
-  await operation;
-  assert.equal(useAssistant.getState().open, false);
-  assert.equal(localStorage.getItem(bindingKey), "account-a");
 });

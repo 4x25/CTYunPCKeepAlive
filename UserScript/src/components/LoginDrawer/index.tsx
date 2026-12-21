@@ -4,8 +4,8 @@ import { ReloadOutlined } from "@ant-design/icons";
 import useAssistant from "../../hooks/useAssistant";
 import {
   ASSISTANT_FRAME_ID,
-  cancelManualAssistantLogin,
   checkAssistantLogin,
+  closeAssistantDrawer,
   handleAssistantMessage,
   releaseAssistantFrame,
   refreshAssistantFrame,
@@ -32,8 +32,9 @@ const LoginDrawer: FC = () => {
     setChecking(true);
     try {
       await checkAssistantLogin();
-    } catch (error) {
-      useAssistant.setState({ message: error instanceof Error ? error.message : "助手登录状态检测失败，请重试" });
+    } catch {
+      const state = useAssistant.getState();
+      if (state.open || state.debugOpen) useAssistant.setState({ message: "助手登录状态检测失败，请重试。" });
     } finally {
       setChecking(false);
     }
@@ -53,10 +54,7 @@ const LoginDrawer: FC = () => {
       destroyOnHidden={false}
       zIndex={1070}
       open={open || debugOpen}
-      onClose={() => {
-        useAssistant.setState({ debugOpen: false });
-        if (open) cancelManualAssistantLogin();
-      }}
+      onClose={closeAssistantDrawer}
       title={debugOpen ? "云智助手调试" : "登录云智助手"}
       extra={(
         <Flex gap={8}>

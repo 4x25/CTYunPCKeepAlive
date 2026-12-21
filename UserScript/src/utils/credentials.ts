@@ -1,5 +1,9 @@
 export const CREDENTIALS_STORAGE_KEY = "CTYunPCKeepAlive_CREDENTIALS";
+export const ASSISTANT_CREDENTIALS_STORAGE_KEY = "CTYunPCKeepAlive_ASSISTANT_CREDENTIALS";
 export const CREDENTIALS_DATABASE = "CTYunPCKeepAlive";
+
+const storageKeys = { main: CREDENTIALS_STORAGE_KEY, assistant: ASSISTANT_CREDENTIALS_STORAGE_KEY };
+type CredentialSource = keyof typeof storageKeys;
 
 export interface Credentials {
   username: string;
@@ -17,8 +21,8 @@ interface EncryptedCredentials {
 const encoder = new TextEncoder();
 const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
 const decode = (text: string) => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
-const additionalData = (accountId: string, revision: string) =>
-  encoder.encode(JSON.stringify([CREDENTIALS_STORAGE_KEY, 2, accountId, revision]));
+const additionalData = (storageKey: string, accountId: string, revision: string) =>
+  encoder.encode(JSON.stringify([storageKey, 2, accountId, revision]));
 
 function assertOrigin() {
   if (location.origin !== "https://pc.ctyun.cn") throw new Error("凭据仅在天翼云电脑页面使用");
@@ -44,10 +48,10 @@ export function getCurrentAccountId(): string | null {
   }
 }
 
-function readRecord(): EncryptedCredentials | null {
+function readRecord(storageKey: string): EncryptedCredentials | null {
   try {
     assertOrigin();
-    const record = JSON.parse(localStorage.getItem(CREDENTIALS_STORAGE_KEY) || "null");
+    const record = JSON.parse(localStorage.getItem(storageKey) || "null");
     if (
       record?.version !== 2 || typeof record.accountId !== "string" ||
       record.accountId !== getCurrentAccountId() || typeof record.revision !== "string" ||
@@ -95,15 +99,12 @@ async function getKey(create: boolean): Promise<CryptoKey> {
   }
 }
 
-export function getCredentialStatus(): { saved: boolean; revision?: string } {
-  const record = readRecord();
+export function getCredentialStatus(source: CredentialSource = "main"): { saved: boolean; revision?: string } {
+  const record = readRecord(storageKeys[source]);
   return { saved: Boolean(record), revision: record?.revision };
 }
 
-export async function saveCredentials(
-  value: Credentials,
-  shouldSave: () => boolean = () => true,
-): Promise<string | null> {
+async function encrypt(value: Credentials, storageKey: string): Promise<EncryptedCredentials> {
   assertOrigin();
   const credentials = validate(value);
   const accountId = getCurrentAccountId();
@@ -113,31 +114,56 @@ export async function saveCredentials(
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const revision = crypto.randomUUID();
     const ciphertext = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: additionalData(accountId, revision) },
+      { name: "AES-GCM", iv, additionalData: additionalData(storageKey, accountId, revision) },
       key, encoder.encode(JSON.stringify(credentials)),
     );
-    if (!shouldSave() || getCurrentAccountId() !== accountId) return null;
-    const record: EncryptedCredentials = {
+    return {
       version: 2, accountId, revision, iv: base64(iv), ciphertext: base64(new Uint8Array(ciphertext)),
     };
-    localStorage.setItem(CREDENTIALS_STORAGE_KEY, JSON.stringify(record));
-    return revision;
   } catch {
     throw new Error("登录凭据加密保存失败");
   }
 }
 
-export async function loadCredentials(): Promise<(Credentials & { revision: string }) | null> {
+export async function saveCredentials(
+  value: Credentials,
+  shouldSave: () => boolean = () => true,
+): Promise<string | null> {
+  const record = await encrypt(value, CREDENTIALS_STORAGE_KEY);
+  if (!shouldSave() || getCurrentAccountId() !== record.accountId) return null;
+  localStorage.setItem(CREDENTIALS_STORAGE_KEY, JSON.stringify(record));
+  // 新的主站密码已通过登录验证，后续优先使用它。
+  localStorage.removeItem(ASSISTANT_CREDENTIALS_STORAGE_KEY);
+  return record.revision;
+}
+
+/** 登录前仅在内存中准备密文，助手会话就绪后才提交。其他标签页更新过任一记录时放弃写入。 */
+export async function prepareAssistantCredentials(value: Credentials): Promise<() => boolean> {
   assertOrigin();
-  const record = readRecord();
+  const main = localStorage.getItem(CREDENTIALS_STORAGE_KEY);
+  const previous = localStorage.getItem(ASSISTANT_CREDENTIALS_STORAGE_KEY);
+  const record = await encrypt(value, ASSISTANT_CREDENTIALS_STORAGE_KEY);
+  return () => {
+    assertOrigin();
+    if (getCurrentAccountId() !== record.accountId || localStorage.getItem(CREDENTIALS_STORAGE_KEY) !== main ||
+      localStorage.getItem(ASSISTANT_CREDENTIALS_STORAGE_KEY) !== previous) return false;
+    localStorage.setItem(ASSISTANT_CREDENTIALS_STORAGE_KEY, JSON.stringify(record));
+    return true;
+  };
+}
+
+export async function loadCredentials(source: CredentialSource = "main"): Promise<(Credentials & { revision: string }) | null> {
+  assertOrigin();
+  const storageKey = storageKeys[source];
+  const record = readRecord(storageKey);
   if (!record) return null;
   try {
     const key = await getKey(false);
     const plaintext = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: decode(record.iv), additionalData: additionalData(record.accountId, record.revision) },
+      { name: "AES-GCM", iv: decode(record.iv), additionalData: additionalData(storageKey, record.accountId, record.revision) },
       key, decode(record.ciphertext),
     );
-    if (readRecord()?.revision !== record.revision) return null;
+    if (readRecord(storageKey)?.revision !== record.revision) return null;
     return { ...validate(JSON.parse(new TextDecoder().decode(plaintext))), revision: record.revision };
   } catch {
     throw new Error("登录凭据无法解密，请重新登录天翼云电脑");
@@ -147,4 +173,5 @@ export async function loadCredentials(): Promise<(Credentials & { revision: stri
 export function clearCredentials() {
   assertOrigin();
   localStorage.removeItem(CREDENTIALS_STORAGE_KEY);
+  localStorage.removeItem(ASSISTANT_CREDENTIALS_STORAGE_KEY);
 }
