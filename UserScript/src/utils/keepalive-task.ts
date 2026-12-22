@@ -11,7 +11,7 @@ export type KeepaliveOptions = {
   batchId?: string;
 } & ({
   task: "keepalive";
-  /** 首次确认成功时立即通知；返回的 Promise 仍等待两路完成清理。 */
+  /** 两路均结束且桌面占用已释放后，保活成功时通知一次。 */
   onSuccess?: () => void;
   holdMs?: never;
   stopSignal?: never;
@@ -342,18 +342,7 @@ export function createKeepaliveRunner({
       return { status: "failed" as const, reason };
     });
 
-    // 通知异常不能改变结果或提前释放 SDK。两路都结束后才汇总并释放桌面。
-    let notified = false;
-    const reportSuccess = <T extends { status: string }>(result: T) => {
-      if (!notified && result.status === "completed" && options.onSuccess) {
-        notified = true;
-        void Promise.resolve().then(options.onSuccess).catch((error) => {
-          logger.warn("keepalive", "notification.failed", "保活成功提示未能显示", { ...context, error });
-        });
-      }
-      return result;
-    };
-    const [sdk, api] = await Promise.all([preview.then(reportSuccess), assistant.then(reportSuccess)]);
+    const [sdk, api] = await Promise.all([preview, assistant]);
     const durationMs = Date.now() - startedAt;
     const summary = { ...context, durationMs, preview: sdk.status, assistant: api.status };
     if (sdk.status === "completed" || api.status === "completed") {
@@ -365,13 +354,13 @@ export function createKeepaliveRunner({
     return { status: "failed", runId, durationMs, reason, error: new Error(reason) };
   }
 
-  function run(desktop: IDesktopListItem, options: KeepaliveOptions): Promise<KeepaliveResult> {
+  async function run(desktop: IDesktopListItem, options: KeepaliveOptions): Promise<KeepaliveResult> {
     if (options.stopSignal?.aborted) {
       const runId = createRunId("stop");
       logger.info("keepalive", "keepalive.cancelled", "任务已提前完成，跳过续命", {
         runId, desktopId: desktop.id, desktopName: desktop.objName, source: options.source,
       });
-      return Promise.resolve({ status: "cancelled", runId, durationMs: 0, reason: "任务已提前完成" });
+      return { status: "cancelled", runId, durationMs: 0, reason: "任务已提前完成" };
     }
     const reason = blockedReason(desktop.id) ?? (!canKeepalive(desktop) ? "桌面状态不可执行" : undefined);
     if (reason) {
@@ -379,7 +368,7 @@ export function createKeepaliveRunner({
       logger.debug("keepalive", "keepalive.skipped", "跳过保活", {
         runId, desktopId: desktop.id, desktopName: desktop.objName, reason, source: options.source,
       });
-      return Promise.resolve({ status: "skipped", runId, durationMs: 0, reason });
+      return { status: "skipped", runId, durationMs: 0, reason };
     }
     const runId = createRunId("keepalive");
     const queuedAt = Date.now();
@@ -411,7 +400,16 @@ export function createKeepaliveRunner({
       });
     connectionQueue = flight.catch(() => {});
     runningDesktops.setState((ids) => new Set(ids).add(desktop.id), true);
-    return flight;
+
+    const result = await flight;
+    if (options.task === "keepalive" && result.status === "completed" && options.onSuccess) {
+      void Promise.resolve().then(options.onSuccess).catch((error) => {
+        logger.warn("keepalive", "notification.failed", "保活成功提示未能显示", {
+          runId, batchId: options.batchId, source: options.source, desktopId: desktop.id, desktopName: desktop.objName, error,
+        });
+      });
+    }
+    return result;
   }
 
   return Object.assign(run, {

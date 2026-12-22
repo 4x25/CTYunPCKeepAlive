@@ -337,21 +337,23 @@ for (const preview of ["completed", "failed", "unconfirmed"]) {
   }
 }
 
-test("助手与预览并发启动，助手先成功时立即提示，预览清理完毕再释放桌面和队列", async (t) => {
+test("助手与预览并发启动，助手先成功时等预览清理并释放桌面后再提示一次", async (t) => {
   const started = [];
   const assistant = Promise.withResolvers();
   const { run, calls } = fixture({ prepareAssistant: (item) => () => {
     started.push(item.id);
     return assistant.promise;
   } });
-  const successes = [];
-  const first = run(desktop("a"), { task: "keepalive", source: "scheduled", onSuccess: () => successes.push("a") });
+  const loadingAtSuccess = [];
+  const first = run(desktop("a"), {
+    task: "keepalive", source: "manual", onSuccess: () => loadingAtSuccess.push(run.isRunning("a")),
+  });
   await flush();
   assert.deepEqual(started, ["a"]);
   assert.ok(calls.some(([action]) => action === "run"));
   assistant.resolve();
   await flush();
-  assert.deepEqual(successes, ["a"]);
+  assert.deepEqual(loadingAtSuccess, []);
   assert.equal(run.isRunning("a"), true);
   assert.equal((await run(desktop("a"), { task: "keepalive", source: "manual" })).status, "skipped");
   const second = run(desktop("b"), { task: "keepalive", source: "manual" });
@@ -359,31 +361,35 @@ test("助手与预览并发启动，助手先成功时立即提示，预览清�
   assert.deepEqual(started, ["a"]);
   t.mock.timers.tick(8_000);
   assert.equal((await first).status, "completed");
+  assert.deepEqual(loadingAtSuccess, [false]);
   await flush();
   assert.deepEqual(started, ["a", "b"]);
   assert.ok(calls.findIndex(([action]) => action === "exit") < calls.findIndex(([action, id]) => action === "run" && id === "b"));
   t.mock.timers.tick(8_000);
   assert.equal((await second).status, "completed");
-  assert.deepEqual(successes, ["a"]);
+  assert.deepEqual(loadingAtSuccess, [false]);
 });
 
-test("预览先成功时立即提示，助手迟到的失败只记录警告", async (t) => {
+test("预览先成功时等助手结束并释放桌面后再提示一次，助手失败只记录警告", async (t) => {
   const assistant = Promise.withResolvers();
   const { run } = fixture({ prepareAssistant: () => () => assistant.promise });
-  let successes = 0;
-  const flight = run(desktop(), { task: "keepalive", source: "scheduled", onSuccess: () => successes++ });
+  const loadingAtSuccess = [];
+  const flight = run(desktop(), {
+    task: "keepalive", source: "scheduled", onSuccess: () => loadingAtSuccess.push(run.isRunning("desk-1")),
+  });
   await flush();
   t.mock.timers.tick(8_000);
   await flush();
-  assert.equal(successes, 1);
+  assert.deepEqual(loadingAtSuccess, []);
+  assert.equal(run.isRunning("desk-1"), true);
   assistant.reject(new Error("助手超时"));
   assert.equal((await flight).status, "completed");
-  assert.equal(successes, 1);
+  assert.deepEqual(loadingAtSuccess, [false]);
   assert.equal(terminalLogs().length, 1);
   assert.equal(logStore.getState().logs.some((log) => log.level === "error"), false);
 });
 
-test("成功提示抛错仍等待预览清理，下一台桌面按顺序执行", async (t) => {
+test("成功提示抛错不影响保活结果和下一台桌面的执行顺序", async (t) => {
   const { run, calls } = fixture({ prepareAssistant: () => async () => {} });
   const first = run(desktop("a"), {
     task: "keepalive", source: "manual", onSuccess: () => { throw new Error("提示异常"); },
@@ -419,16 +425,20 @@ test("助手成功时预览清理超时仍隔离迟到请求，不改变本次�
   let deletes = 0;
   const late = Promise.withResolvers();
   app.desktop.deleteDesktopConnection = async () => { if (++deletes === 2) await late.promise; };
-  const result = run(desktop(), { task: "keepalive", source: "manual" });
+  const onSuccess = t.mock.fn();
+  const result = run(desktop(), { task: "keepalive", source: "manual", onSuccess });
   await flush();
   t.mock.timers.tick(8_000);
   await flush();
+  assert.equal(onSuccess.mock.callCount(), 0);
   t.mock.timers.tick(30_000);
   assert.equal((await result).status, "completed");
+  assert.equal(onSuccess.mock.callCount(), 1);
   assert.match(run.blockedReason("desk-1"), /超时请求/);
   late.resolve();
   await flush();
   assert.equal(run.blockedReason("desk-1"), undefined);
+  assert.equal(onSuccess.mock.callCount(), 1);
   assert.equal(terminalLogs().length, 1);
 });
 
