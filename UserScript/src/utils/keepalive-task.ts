@@ -2,16 +2,25 @@ import { createStore } from "zustand/vanilla";
 import type { IDesktopListItem, ICTYunConfig } from "../types/ctyun";
 import type { IDesktopInfo } from "./index";
 import type { SDKTimers } from "./ctyun-sdk";
-import { createRunId, logger, type TriggerSource } from "./logger.ts";
+import { createRunId, logger, normalizeLogValue, type TriggerSource } from "./logger.ts";
 import { requestSDK, SDK_TIMEOUT_MS } from "./sdk-request.ts";
+import type { prepareAssistantKeepalive } from "./assistant-keepalive";
 
-export interface KeepaliveOptions {
+export type KeepaliveOptions = {
   source: TriggerSource;
-  holdMs?: number;
   batchId?: string;
+} & ({
+  task: "keepalive";
+  /** 首次确认成功时立即通知；返回的 Promise 仍等待两路完成清理。 */
+  onSuccess?: () => void;
+  holdMs?: never;
+  stopSignal?: never;
+} | {
+  task: "point-login" | "point-duration";
+  holdMs: number;
   /** 任务提前完成时中止保持；已发出的 SDK 请求仍按原流程清理。 */
   stopSignal?: AbortSignal;
-}
+});
 
 export interface KeepaliveResult {
   status: "completed" | "unconfirmed" | "failed" | "skipped" | "cancelled";
@@ -29,6 +38,7 @@ const BACKGROUND_HOLD_GRACE_MS = 90_000;
 interface Dependencies {
   getApp: () => Window["__APP__"];
   createConfig: (info: IDesktopInfo) => ICTYunConfig;
+  prepareAssistant: typeof prepareAssistantKeepalive;
   browserPage?: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
   timers?: SDKTimers;
   now?: () => number;
@@ -38,9 +48,15 @@ export function canKeepalive(desktop: IDesktopListItem): boolean {
   return desktop.useStatus === "25" || desktop.useStatusText === "运行中";
 }
 
-/** Owns the complete desktop operation, including preparation and cleanup. */
+function failureMessage(error: unknown, fallback: string) {
+  const detail = normalizeLogValue(error);
+  if (!detail || typeof detail !== "object" || Array.isArray(detail) || typeof detail.message !== "string") return fallback;
+  return detail.message.replace(/\s+/g, " ").trim().slice(0, 160) || fallback;
+}
+
+/** 统一管理桌面占用、只读预览连接和助手保活。 */
 export function createKeepaliveRunner({
-  getApp, createConfig, browserPage, timers = globalThis, now = () => performance.now(),
+  getApp, createConfig, prepareAssistant, browserPage, timers = globalThis, now = () => performance.now(),
 }: Dependencies) {
   const runningDesktops = createStore<ReadonlySet<string>>(() => new Set());
   const pendingRequests = new Map<string, { runId: string; stage: string }>();
@@ -50,8 +66,9 @@ export function createKeepaliveRunner({
   // The SDK exposes a single clink instance: overlapping runs would stop each other.
   let connectionQueue: Promise<unknown> = Promise.resolve();
 
-  async function execute(desktop: IDesktopListItem, options: KeepaliveOptions, runId: string, queuedAt: number): Promise<KeepaliveResult> {
+  async function executePreview(desktop: IDesktopListItem, options: KeepaliveOptions, runId: string, queuedAt: number): Promise<KeepaliveResult> {
     const holdMs = options.holdMs ?? 8000;
+    const dual = options.task === "keepalive";
     const stopSignal = options.stopSignal;
     const cancelledReason = "任务已提前完成，续命已提前终止";
     const abortError = new Error(cancelledReason);
@@ -62,11 +79,11 @@ export function createKeepaliveRunner({
       desktopId: desktop.id,
       desktopName: desktop.objName,
       source: options.source,
-      task: holdMs > 8_000 ? "duration" : "keepalive",
+      task: options.task,
       holdMs,
       queueWaitMs: startedAt - queuedAt,
     };
-    logger.info("keepalive", "keepalive.started", "开始保活流程", context);
+    logger.info("keepalive", "keepalive.started", dual ? "开始双路保活" : "开始积分任务只读预览连接", context);
 
     let app: Window["__APP__"] | undefined;
     let recordTouched = false;
@@ -280,11 +297,12 @@ export function createKeepaliveRunner({
     const connectedDurationMs = connectedAt === undefined ? undefined : (disconnectedAt ?? Date.now()) - connectedAt;
     if (failure || cleanupErrors.length) {
       const detail = failure ?? cleanupErrors[0];
-      logger.error("keepalive", "keepalive.failed", failure ? "保活流程失败" : "保活等待结束，但连接清理失败", {
+      logger[dual ? "warn" : "error"]("keepalive", dual ? "preview.failed" : "keepalive.failed",
+        failure ? "只读预览连接失败" : "只读预览连接清理失败", {
         ...context, durationMs, connectedDurationMs, stage: detail.stage, state: lastState, error: detail.error, cleanupErrors,
         ...(cleanupSkipped ? { cleanupSkipped } : {}),
       });
-      return { status: "failed", runId, durationMs, error: detail.error };
+      return { status: "failed", runId, durationMs, error: detail.error, reason: failureMessage(detail.error, `${detail.stage}失败`) };
     }
 
     if (cancelled) {
@@ -295,12 +313,56 @@ export function createKeepaliveRunner({
     }
 
     const confirmed = connectedAt !== undefined;
-    logger[confirmed ? "info" : "warn"]("keepalive", confirmed ? "keepalive.completed" : "keepalive.unconfirmed",
-      confirmed ? "保活完成，连接已清理" : "连接请求保持流程结束，SDK 连接结果待确认", {
+    const event = `${dual ? "preview" : "keepalive"}.${confirmed ? "completed" : "unconfirmed"}`;
+    logger[confirmed ? "info" : "warn"]("keepalive", event,
+      confirmed ? "只读预览完成，连接已清理" : "只读预览结束，SDK 未确认连接", {
       ...context, durationMs, connected: confirmed, state: lastState,
       ...(confirmed ? { connectedDurationMs } : { reason: "SDK 状态事件不可用" }),
     });
     return { status: confirmed ? "completed" : "unconfirmed", runId, durationMs };
+  }
+
+  async function executeDual(
+    desktop: IDesktopListItem, options: Extract<KeepaliveOptions, { task: "keepalive" }>,
+    runId: string, queuedAt: number, runAssistant: () => Promise<void>,
+  ): Promise<KeepaliveResult> {
+    const startedAt = Date.now();
+    const context = { runId, batchId: options.batchId, source: options.source, desktopId: desktop.id, desktopName: desktop.objName };
+    const preview = executePreview(desktop, options, runId, queuedAt).catch((error: unknown) => {
+      const reason = failureMessage(error, "只读预览异常");
+      logger.warn("keepalive", "preview.failed", "只读预览异常结束", { ...context, reason });
+      return { status: "failed" as const, reason };
+    });
+    const assistant = Promise.resolve().then(runAssistant).then(() => {
+      logger.info("keepalive", "assistant.completed", "云智助手保活成功", { ...context, durationMs: Date.now() - startedAt });
+      return { status: "completed" as const };
+    }, (error: unknown) => {
+      const reason = failureMessage(error, "助手保活请求失败");
+      logger.warn("keepalive", "assistant.failed", "云智助手保活失败", { ...context, durationMs: Date.now() - startedAt, reason });
+      return { status: "failed" as const, reason };
+    });
+
+    // 通知异常不能改变结果或提前释放 SDK。两路都结束后才汇总并释放桌面。
+    let notified = false;
+    const reportSuccess = <T extends { status: string }>(result: T) => {
+      if (!notified && result.status === "completed" && options.onSuccess) {
+        notified = true;
+        void Promise.resolve().then(options.onSuccess).catch((error) => {
+          logger.warn("keepalive", "notification.failed", "保活成功提示未能显示", { ...context, error });
+        });
+      }
+      return result;
+    };
+    const [sdk, api] = await Promise.all([preview.then(reportSuccess), assistant.then(reportSuccess)]);
+    const durationMs = Date.now() - startedAt;
+    const summary = { ...context, durationMs, preview: sdk.status, assistant: api.status };
+    if (sdk.status === "completed" || api.status === "completed") {
+      logger.info("keepalive", "keepalive.completed", "保活完成", summary);
+      return { status: "completed", runId, durationMs };
+    }
+    const reason = `只读预览：${sdk.reason ?? "SDK 未确认连接"}\n云智助手：${api.reason}`;
+    logger.error("keepalive", "keepalive.failed", "两路保活均未成功", { ...summary, reason });
+    return { status: "failed", runId, durationMs, reason, error: new Error(reason) };
   }
 
   function run(desktop: IDesktopListItem, options: KeepaliveOptions): Promise<KeepaliveResult> {
@@ -326,8 +388,20 @@ export function createKeepaliveRunner({
         runId, batchId: options.batchId, desktopId: desktop.id, desktopName: desktop.objName, source: options.source,
       });
     }
-    // Reserve synchronously, before any SDK calls, so manual and scheduled triggers share one guard.
-    const flight = connectionQueue.then(() => execute(desktop, options, runId, queuedAt))
+    // 积分任务只需要只读预览，所有触发入口共享同一个桌面占用和 SDK 队列。
+    let execute: () => Promise<KeepaliveResult>;
+    if (options.task === "keepalive") {
+      let assistant: () => Promise<void>;
+      try {
+        assistant = prepareAssistant(desktop, { runId, source: options.source });
+      } catch (error) {
+        assistant = () => Promise.reject(error);
+      }
+      execute = () => executeDual(desktop, options, runId, queuedAt, assistant);
+    } else {
+      execute = () => executePreview(desktop, options, runId, queuedAt);
+    }
+    const flight = connectionQueue.then(execute)
       .finally(() => {
         runningDesktops.setState((ids) => {
           const next = new Set(ids);

@@ -10,11 +10,12 @@ import { AssistantHttpError } from "./assistant-response";
 import {
   ASSISTANT_CREDENTIAL_CHANNEL, assistantFrameClient, disposeAssistantFrame, type AssistantCredentialMessage,
 } from "./assistant-bridge";
-import { styleAssistantLogin, type AssistantPageState } from "./assistant-page";
+import { styleAssistantLogin, type AssistantPageRequest, type AssistantPageState } from "./assistant-page";
 import {
   ASSISTANT_FRAME_ID,
   ASSISTANT_ORIGIN,
   ASSISTANT_URL,
+  type AssistantKeepaliveParams,
   IAM_ORIGIN,
   assistantReturnUrl,
   isAssistantWorkspace,
@@ -86,6 +87,7 @@ let verifiedPage: { pageId: string; revision: string } | undefined;
 let pendingSSO: { frame: HTMLIFrameElement; revision: string } | undefined;
 let missionFlight: { promise: Promise<void>; revision?: string; generation: number } | null = null;
 const interactionLocks = new Map<HTMLIFrameElement, number>();
+const pageRequests = new Set<Promise<unknown>>();
 const guardedDocuments = new WeakSet<Document>();
 const credentialCaptures = new WeakMap<HTMLIFrameElement, CredentialCapture>();
 const credentialArms = new WeakMap<HTMLIFrameElement, Promise<void>>();
@@ -554,6 +556,7 @@ export async function styleAssistantFrame() {
 export function releaseAssistantFrame() {
   stopManualCheck();
   pendingSSO = undefined;
+  verifiedPage = undefined;
   clearCredentialCapture(getFrame());
   if (loginFlight?.manual) cancelManualAssistantLogin();
   const frame = getFrame();
@@ -859,6 +862,8 @@ export function ensureAssistantSession(options: {
   retryInitialization?: boolean;
   /** 等待当前登录检查结束后重新发起一次；用于 401 失效绑定后的强制复位 */
   forceReset?: boolean;
+  /** 排队期间调用方可能已超时；只检查本次等待，不取消共享登录。 */
+  checkActive?: () => void;
 } = {}): Promise<void> {
   if (options.manual) {
     useAssistant.setState({
@@ -866,14 +871,28 @@ export function ensureAssistantSession(options: {
       message: "请登录云智助手，完成后将自动继续。",
     });
   }
+  // 退出会导航共享 iframe。等已发出的领取、查询和对话收尾，再决定是否仍需重登。
+  if (options.forceReset && !loginFlight?.forceReset && (loginFlight || pageRequests.size)) {
+    const checkActive = options.checkActive ?? captureAssistantAccount();
+    const pageId = verifiedPage?.pageId;
+    const current = loginFlight;
+    const manual = current?.manual;
+    const pending = [...pageRequests];
+    if (current) pending.push(current.promise);
+    return Promise.allSettled(pending).then(() => {
+      checkActive();
+      if (verifiedPage && ((pageId && pageId !== verifiedPage.pageId) || (manual && current.sessionReady))) return;
+      return ensureAssistantSession(options);
+    });
+  }
   if (loginFlight) {
     const revision = sessionIdentity();
-    if (loginFlight.cancelled || (loginFlight.revision && revision !== loginFlight.revision) ||
-      (options.forceReset && !loginFlight.forceReset)) {
+    if (loginFlight.cancelled || (loginFlight.revision && revision !== loginFlight.revision)) {
       const generation = accountGeneration;
       return loginFlight.promise.catch(() => {}).then(() => {
         if (generation !== accountGeneration) throw new AssistantError("主站账号已变化，本次助手操作已停止");
         if (revision) assertCredentialRevision(revision);
+        options.checkActive?.();
         return ensureAssistantSession(options);
       });
     }
@@ -887,6 +906,7 @@ export function ensureAssistantSession(options: {
     }
     return loginFlight.promise;
   }
+  if (options.forceReset) invalidateAssistantSession();
   const sessionRunId = createRunId("assistant");
   pendingSSO = undefined;
   const startedAt = Date.now();
@@ -962,11 +982,16 @@ async function taskContext(frame: HTMLIFrameElement) {
   }, "助手云端模型加载超时，请稍后重试");
 }
 
+function trackPageRequest<T>(request: Promise<T>): Promise<T> {
+  pageRequests.add(request);
+  return request.finally(() => { pageRequests.delete(request); });
+}
+
 async function sendQuestion(runId: string, revision: string) {
   const frame = getFrame()!;
   const release = lockInteractions(frame);
   try {
-    return await sendQuestionLocked(frame, runId, revision);
+    return await trackPageRequest(sendQuestionLocked(frame, runId, revision));
   } finally {
     release();
   }
@@ -994,7 +1019,9 @@ async function sendQuestionLocked(frame: HTMLIFrameElement, runId: string, revis
   }
 }
 
-export async function requestAssistantFrameJson(path: string, params: Record<string, unknown> = {}) {
+async function requestVerifiedPage(
+  request: Extract<AssistantPageRequest, { action: "json" | "keepalive" }>, checkActive?: () => void,
+) {
   const revision = sessionIdentity();
   if (!revision) throw new AssistantError("请先登录天翼云电脑");
   assertCredentialRevision(revision);
@@ -1002,12 +1029,26 @@ export async function requestAssistantFrameJson(path: string, params: Record<str
   if (!frame) throw new AssistantError("助手页面尚未创建");
   const ctx = await context(frame);
   if (!ctx) throw new AssistantError("助手页面尚未就绪");
+  checkActive?.();
   assertVerifiedPage(ctx.pageId, revision);
+  const bridge = client(frame);
   try {
-    return await client(frame).call({ action: "json", path, params }, ctx.pageId);
+    return await bridge.call(request, ctx.pageId);
   } finally {
     assertCredentialRevision(revision);
+    if (request.action === "keepalive" && (getFrame() !== frame || bridge.pageId !== ctx.pageId)) {
+      throw new AssistantError("助手页面已变化，本次保活已停止");
+    }
   }
+}
+
+export function requestAssistantFrameJson(path: string, params: Record<string, unknown> = {}) {
+  return trackPageRequest(requestVerifiedPage({ action: "json", path, params }));
+}
+
+export async function requestAssistantFrameKeepalive(params: AssistantKeepaliveParams, checkActive?: () => void): Promise<void> {
+  const confirmed = await trackPageRequest(requestVerifiedPage({ action: "keepalive", params }, checkActive));
+  if (confirmed !== true) throw new AssistantError("未收到助手保活成功回执");
 }
 
 export function doMission4(options: { source?: TriggerSource } = {}): Promise<void> {
@@ -1052,7 +1093,6 @@ export function doMission4(options: { source?: TriggerSource } = {}): Promise<vo
       } catch (error) {
         if (error instanceof SessionExpiredError && attempt === 0) {
           checkAccount();
-          localStorage.removeItem(SESSION_BINDING_KEY);
           logger.warn("assistant", "assistant.session.retry", "任务期间登录失效，重新登录后重试一次", { runId });
           continue;
         }

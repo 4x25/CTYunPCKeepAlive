@@ -1,9 +1,10 @@
 import { abortable, AssistantHttpError, readAssistantResponse } from "./assistant-response";
-import { ASSISTANT_ORIGIN, TOKEN_TASKS_PATH } from "./assistant-auth";
+import { ASSISTANT_ORIGIN, TOKEN_TASKS_PATH, type AssistantKeepaliveParams } from "./assistant-auth";
 import { upstreamMessage } from "./errors";
 import { loadAssistantModule } from "./assistant-runtime";
 
 const CHAT_PATH = "/ai/portal/v3/openai/chat/completions";
+const KEEPALIVE_PATH = "/api/v3/openclaw-hub/desktops/prevent-power-strategy";
 const TASK_GATEWAY_WAIT_MS = 5_000;
 type AnyFunction = (...args: any[]) => any;
 interface AssistantRuntime {
@@ -240,8 +241,50 @@ export async function requestAssistantJson(
   }
 
   const url = resolveJsonUrl(runtime, path, params);
+  const json = await fetchAssistantJson(win, url, headers, deadline);
+  if (json && typeof json === "object" && !Array.isArray(json)) {
+    const body = json as Record<string, unknown>;
+    const resultCode = Number(body.resultCode);
+    if (resultCode === 40401) {
+      throw new AssistantHttpError("unauthorized", "助手登录状态失效", 401, true);
+    }
+    if (Number.isFinite(resultCode) && resultCode !== 0) {
+      throw new AssistantHttpError("business", upstreamMessage(body.resultMsg, "助手接口返回业务失败"), 200);
+    }
+  }
+  return json;
+}
+
+/** 保活接口使用固定地址、助手认证和顶层 code，独立于 Token 中心的网关与签名。 */
+export async function preventPowerStrategy(
+  win: Window, { desktopName, desktopUuid, deadline }: AssistantKeepaliveParams,
+): Promise<true> {
+  const doc = win.document;
+  const runtime = await requireRuntime(win);
+  if (win.document !== doc) throw new AssistantHttpError("network", "助手页面已变化，请重试");
+  const authorization = jsonAuthorization(runtime);
+  if (!authorization) throw new AssistantHttpError("unauthorized", "助手登录状态已失效");
+  const url = new URL(KEEPALIVE_PATH, ASSISTANT_ORIGIN);
+  url.searchParams.set("desktopName", btoa(String.fromCharCode(...new TextEncoder().encode(desktopName))));
+  url.searchParams.set("desktopUuid", desktopUuid);
+  url.searchParams.set("sourceType", "0");
+  const json = await fetchAssistantJson(win, url, { Accept: "application/json", "YL-Authorization": authorization }, deadline);
+  const code = (json as { code?: unknown } | null)?.code;
+  if (code === 0 || code === "0") return true;
+  if (typeof code !== "number" && !(typeof code === "string" && /^\d+$/.test(code))) {
+    throw new AssistantHttpError("protocol", "助手保活响应缺少有效状态码");
+  }
+  const message = Number(code) === 1001 ? "云电脑名称参数异常" : Number(code) === 1003
+    ? "云电脑未在云智助手登记" : `助手拒绝保活请求（code=${Number(code)}）`;
+  throw new AssistantHttpError("business", message, 200);
+}
+
+async function fetchAssistantJson(
+  win: Window, url: URL, headers: Record<string, string>, deadline: number,
+): Promise<unknown> {
   const remainingMs = deadline - Date.now();
   if (remainingMs <= 0) throw new AssistantHttpError("timeout", "助手接口请求超时");
+  const keepalive = url.pathname === KEEPALIVE_PATH;
   const iframeWindow = win as Window & typeof globalThis;
   const controller = new iframeWindow.AbortController();
   const timer = setTimeout(() => controller.abort(), remainingMs);
@@ -250,6 +293,7 @@ export async function requestAssistantJson(
     try {
       response = await abortable(win.fetch(url.href, {
         method: "GET",
+        ...(keepalive ? { cache: "no-store" } : {}),
         credentials: "include",
         redirect: "error",
         headers,
@@ -267,35 +311,22 @@ export async function requestAssistantJson(
       void response.body?.cancel().catch(() => {});
       throw new AssistantHttpError("unauthorized", "助手登录状态失效", 401, true);
     }
-    if (!response.ok) {
+    if (keepalive ? response.status !== 200 : !response.ok) {
       void response.body?.cancel().catch(() => {});
       throw new AssistantHttpError("http", `助手接口请求失败（${response.status}）`, response.status);
     }
     let text: string;
     try {
-      text = await response.text();
+      text = await abortable(response.text(), controller.signal);
     } catch {
       if (controller.signal.aborted) throw new AssistantHttpError("timeout", "助手接口响应超时");
       throw new AssistantHttpError("network", "助手接口响应中断");
     }
-    let json: unknown;
     try {
-      json = JSON.parse(text);
+      return JSON.parse(text);
     } catch {
       throw new AssistantHttpError("protocol", "助手接口返回的不是 JSON", response.status);
     }
-    if (json && typeof json === "object" && !Array.isArray(json)) {
-      const body = json as Record<string, unknown>;
-      const resultCode = Number(body.resultCode);
-      if (resultCode === 40401) {
-        throw new AssistantHttpError("unauthorized", "助手登录状态失效", 401, true);
-      }
-      if (Number.isFinite(resultCode) && resultCode !== 0) {
-        const message = upstreamMessage(body.resultMsg, "助手接口返回业务失败");
-        throw new AssistantHttpError("business", message, response.status);
-      }
-    }
-    return json;
   } finally {
     clearTimeout(timer);
     controller.abort();

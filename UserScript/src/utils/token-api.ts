@@ -2,14 +2,9 @@
  * 云智助手 Token 数据：与 token 中心页（#/aitoken）使用同一组接口，
  * 通过常驻助手 iframe 的运行时完成登录态与签名。
  */
-import {
-  captureAssistantAccount,
-  ensureAssistantSession,
-  invalidateAssistantSession,
-  requestAssistantFrameJson,
-} from "./assistant";
+import { requestAssistantFrameJson } from "./assistant";
+import { isRetryableAuthError, withAssistantRetry } from "./assistant-request";
 import { TOKEN_USAGE_PATH, TOKEN_TASKS_PATH, TOKEN_RECEIVE_PATH } from "./assistant-auth";
-import { AssistantHttpError } from "./assistant-response";
 import { logger } from "./logger";
 import { upstreamMessage } from "./errors";
 import {
@@ -52,35 +47,9 @@ function parseTasks(value: unknown): RawTokenTask[] {
   return Array.isArray(body.data) ? (body.data as RawTokenTask[]) : [];
 }
 
-function isRetryableAuthError(error: unknown): error is AssistantHttpError {
-  return error instanceof AssistantHttpError &&
-    error.kind === "unauthorized" && error.retryableAuth;
-}
-
-/** 助手接口统一登录与 401 重登；只重试明确未被接收的鉴权失败。 */
 interface SnapshotOptions {
   retryInitialization?: boolean;
   silent?: boolean;
-}
-
-async function withAssistantRetry<T>(action: () => Promise<T>, options: SnapshotOptions = {}): Promise<T> {
-  const checkAccount = captureAssistantAccount();
-  await ensureAssistantSession({ reportFailure: false, ...options });
-  checkAccount();
-  try {
-    const response = await action();
-    checkAccount();
-    return response;
-  } catch (error) {
-    checkAccount();
-    if (!isRetryableAuthError(error)) throw error;
-    invalidateAssistantSession();
-    await ensureAssistantSession({ refresh: true, forceReset: true, reportFailure: false, silent: options.silent });
-    checkAccount();
-    const response = await action();
-    checkAccount();
-    return response;
-  }
 }
 
 function joinWarnings(...parts: (string | null)[]): string | null {

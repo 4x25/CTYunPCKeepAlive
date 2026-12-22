@@ -1,9 +1,9 @@
 import {
-  ASSISTANT_ORIGIN, IAM_ORIGIN, isAssistantDocument,
+  ASSISTANT_ORIGIN, IAM_ORIGIN, isAssistantDocument, ASSISTANT_KEEPALIVE_TIMEOUT_MS, type AssistantKeepaliveParams,
   assistantWebLoginUrl, isAssistantLoginRoute,
   TOKEN_USAGE_PATH, TOKEN_TASKS_PATH, TOKEN_RECEIVE_PATH,
 } from "./assistant-auth";
-import { isAssistantHttpReady, requestAssistantJson, sendAssistantMessage } from "./assistant-http";
+import { isAssistantHttpReady, preventPowerStrategy, requestAssistantJson, sendAssistantMessage } from "./assistant-http";
 import { AssistantHttpError, type AssistantChatResult } from "./assistant-response";
 import type { Credentials } from "./credentials";
 
@@ -27,6 +27,7 @@ export type AssistantPageRequest =
   | { action: "submitLogin"; credentials: Credentials }
   | { action: "clearSession" }
   | { action: "chat"; question: string }
+  | { action: "keepalive"; params: AssistantKeepaliveParams }
   | { action: "json"; path: string; params: Record<string, unknown> };
 
 export interface AssistantPageResults {
@@ -36,6 +37,7 @@ export interface AssistantPageResults {
   submitLogin: "submitted" | "verification-required";
   clearSession: void;
   chat: AssistantChatResult;
+  keepalive: true;
   json: unknown;
 }
 
@@ -204,6 +206,20 @@ export async function executeAssistantPage(win: Window, request: AssistantPageRe
         throw new Error("助手对话参数无效");
       }
       return sendAssistantMessage(win, request.question);
+    case "keepalive": {
+      const params = request.params;
+      if (state.origin !== ASSISTANT_ORIGIN || !params ||
+        typeof params.desktopUuid !== "string" || !params.desktopUuid.trim() || params.desktopUuid.length > 256 ||
+        typeof params.desktopName !== "string" || !params.desktopName.trim() || params.desktopName.length > 1024 ||
+        !Number.isSafeInteger(params.deadline) || params.deadline > Date.now() + ASSISTANT_KEEPALIVE_TIMEOUT_MS) {
+        throw new AssistantHttpError("configuration", "助手保活请求参数异常");
+      }
+      if (params.deadline <= Date.now()) throw new AssistantHttpError("timeout", "助手保活超时");
+      if (!state.sessionReady || state.verificationRequired) {
+        throw new AssistantHttpError("unauthorized", "请先完成云智助手登录");
+      }
+      return preventPowerStrategy(win, params);
+    }
     case "json":
       if (state.origin !== ASSISTANT_ORIGIN ||
         ![TOKEN_USAGE_PATH, TOKEN_TASKS_PATH, TOKEN_RECEIVE_PATH].includes(request.path) ||

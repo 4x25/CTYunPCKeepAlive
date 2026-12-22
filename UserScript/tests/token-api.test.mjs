@@ -4,13 +4,12 @@ import { registerHooks } from "node:module";
 
 globalThis.__ensureCalls = 0;
 globalThis.__ensureOptions = [];
-globalThis.__invalidateCalls = 0;
 
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "./assistant") {
       return {
-        url: "data:text/javascript,export const captureAssistantAccount = () => () => {}; export const ensureAssistantSession = async (options = {}) => { globalThis.__ensureCalls += 1; globalThis.__ensureOptions.push(options); }; export const invalidateAssistantSession = () => { globalThis.__invalidateCalls += 1; }; export const requestAssistantFrameJson = (path, params) => globalThis.__requestToken(undefined, path, params);",
+        url: "data:text/javascript,export const captureAssistantAccount = () => () => {}; export const ensureAssistantSession = async (options = {}) => { globalThis.__ensureCalls += 1; globalThis.__ensureOptions.push(options); }; export const requestAssistantFrameJson = (path, params) => globalThis.__requestToken(undefined, path, params);",
         shortCircuit: true,
       };
     }
@@ -74,7 +73,6 @@ function reset(mode) {
   state.calls = 0;
   globalThis.__ensureCalls = 0;
   globalThis.__ensureOptions = [];
-  globalThis.__invalidateCalls = 0;
   globalThis.__requestToken = async (_win, path) => {
     state.calls += 1;
     if (state.mode === "auth" && state.calls <= 2) {
@@ -137,13 +135,12 @@ test("usage 或 tasks 单侧失败时展示另一侧并给出部分数据提示"
   assert.match(businessFailed.warning, /任务列表解析失败/);
 });
 
-test("401 会先失效助手绑定，再重新登录并重试一次", async () => {
+test("401 请求强制重登并重试一次", async () => {
   reset("auth");
   const snapshot = await fetchTokenSnapshot();
   assert.equal(snapshot.tasks.length, 2);
   assert.equal(globalThis.__ensureCalls, 2);
   assert.equal(globalThis.__ensureOptions[1].forceReset, true);
-  assert.equal(globalThis.__invalidateCalls, 1);
   assert.equal(state.calls, 4);
 });
 
@@ -203,7 +200,6 @@ test("签到接口的 401 只重登并重试一次", async () => {
   };
   await receiveTokenTask(3001, 6);
   assert.equal(globalThis.__ensureCalls, 2);
-  assert.equal(globalThis.__invalidateCalls, 1);
   assert.equal(globalThis.__ensureOptions[1].forceReset, true);
   assert.equal(state.calls, 2);
 });

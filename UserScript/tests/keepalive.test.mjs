@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { beforeEach, test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { createKeepaliveRunner } from "../src/utils/keepalive-task.ts";
 import { logStore } from "../src/utils/logger.ts";
 
@@ -9,7 +10,9 @@ const desktop = (id = "desk-1") => ({ id, objName: `电脑 ${id}`, useStatus: "2
 const terminalLogs = () => logStore.getState().logs.filter((entry) =>
   ["keepalive.completed", "keepalive.unconfirmed", "keepalive.failed"].includes(entry.event));
 
-function fixture({ autoConnect = true, observable = true, browserPage } = {}) {
+function fixture({ autoConnect = true, observable = true, browserPage, prepareAssistant = () => {
+  throw new Error("积分预览不应准备助手请求");
+} } = {}) {
   const listeners = new Set();
   const calls = [];
   let connections = 0;
@@ -33,12 +36,16 @@ function fixture({ autoConnect = true, observable = true, browserPage } = {}) {
       exit: () => { calls.push(["exit"]); },
     },
   };
-  const run = createKeepaliveRunner({
+  const runner = createKeepaliveRunner({
     getApp: () => app,
+    prepareAssistant,
     browserPage,
     now: () => Date.now(),
     createConfig: (info) => ({ desktopId: info.desktopId, token: "connection-token-fixture" }),
   });
+  // 既有 SDK 生命周期用例只测试预览，双路用例显式选择 keepalive。
+  const run = Object.assign((item, options) => runner(item, options.task === "keepalive"
+    ? options : { task: "point-login", holdMs: 8_000, ...options }), runner);
   return { app, run, calls, emit, listeners };
 }
 
@@ -286,7 +293,7 @@ test("中止期间的真实请求超时仍返回失败并保留清理状态", as
   assert.match(failed.context.cleanupSkipped, /等待超时请求结束后|超时请求尚未结束/);
 });
 
-test("SDK 缺少状态事件时标记待确认，不声称保活成功", async (t) => {
+test("积分预览缺少 SDK 状态事件时保留待确认结果", async (t) => {
   const { run } = fixture({ observable: false });
   const flight = run(desktop(), { source: "manual" });
   await flush();
@@ -294,6 +301,146 @@ test("SDK 缺少状态事件时标记待确认，不声称保活成功", async (
   assert.equal((await flight).status, "unconfirmed");
   assert.equal(terminalLogs()[0].level, "warn");
   assert.equal(terminalLogs()[0].context.connected, false);
+});
+
+for (const preview of ["completed", "failed", "unconfirmed"]) {
+  for (const assistant of ["completed", "failed"]) {
+    test(`双路保活：只读预览 ${preview}，助手 ${assistant}，只报告一次最终结果`, async (t) => {
+      const { run, app, listeners } = fixture({
+        observable: preview !== "unconfirmed",
+        prepareAssistant: () => async () => { if (assistant === "failed") throw new Error("助手网络异常"); },
+      });
+      if (preview === "failed") app.clink.run = () => { throw new Error("预览连接异常"); };
+      let successes = 0;
+      const flight = run(desktop(), {
+        task: "keepalive", source: "manual", batchId: "test", onSuccess: () => successes++,
+      });
+      await flush();
+      t.mock.timers.tick(8_000);
+      const result = await flight;
+      const succeeded = preview === "completed" || assistant === "completed";
+      assert.equal(result.status, succeeded ? "completed" : "failed");
+      assert.equal(successes, Number(succeeded));
+      assert.equal(listeners.size, 0);
+      assert.equal(run.isRunning("desk-1"), false);
+      const logs = logStore.getState().logs;
+      assert.ok(logs.every((log) => log.context.runId === result.runId && log.context.batchId === "test"));
+      assert.equal(logs.filter((log) => log.level === "error").length, Number(!succeeded));
+      assert.equal(terminalLogs().length, 1);
+      assert.equal(terminalLogs()[0].context.preview, preview);
+      assert.equal(terminalLogs()[0].context.assistant, assistant);
+      if (!succeeded) {
+        assert.match(result.reason, /云智助手：助手网络异常/);
+        assert.match(result.reason, preview === "failed" ? /只读预览：预览连接异常/ : /只读预览：SDK 未确认连接/);
+      }
+    });
+  }
+}
+
+test("助手与预览并发启动，助手先成功时立即提示，预览清理完毕再释放桌面和队列", async (t) => {
+  const started = [];
+  const assistant = Promise.withResolvers();
+  const { run, calls } = fixture({ prepareAssistant: (item) => () => {
+    started.push(item.id);
+    return assistant.promise;
+  } });
+  const successes = [];
+  const first = run(desktop("a"), { task: "keepalive", source: "scheduled", onSuccess: () => successes.push("a") });
+  await flush();
+  assert.deepEqual(started, ["a"]);
+  assert.ok(calls.some(([action]) => action === "run"));
+  assistant.resolve();
+  await flush();
+  assert.deepEqual(successes, ["a"]);
+  assert.equal(run.isRunning("a"), true);
+  assert.equal((await run(desktop("a"), { task: "keepalive", source: "manual" })).status, "skipped");
+  const second = run(desktop("b"), { task: "keepalive", source: "manual" });
+  await flush();
+  assert.deepEqual(started, ["a"]);
+  t.mock.timers.tick(8_000);
+  assert.equal((await first).status, "completed");
+  await flush();
+  assert.deepEqual(started, ["a", "b"]);
+  assert.ok(calls.findIndex(([action]) => action === "exit") < calls.findIndex(([action, id]) => action === "run" && id === "b"));
+  t.mock.timers.tick(8_000);
+  assert.equal((await second).status, "completed");
+  assert.deepEqual(successes, ["a"]);
+});
+
+test("预览先成功时立即提示，助手迟到的失败只记录警告", async (t) => {
+  const assistant = Promise.withResolvers();
+  const { run } = fixture({ prepareAssistant: () => () => assistant.promise });
+  let successes = 0;
+  const flight = run(desktop(), { task: "keepalive", source: "scheduled", onSuccess: () => successes++ });
+  await flush();
+  t.mock.timers.tick(8_000);
+  await flush();
+  assert.equal(successes, 1);
+  assistant.reject(new Error("助手超时"));
+  assert.equal((await flight).status, "completed");
+  assert.equal(successes, 1);
+  assert.equal(terminalLogs().length, 1);
+  assert.equal(logStore.getState().logs.some((log) => log.level === "error"), false);
+});
+
+test("成功提示抛错仍等待预览清理，下一台桌面按顺序执行", async (t) => {
+  const { run, calls } = fixture({ prepareAssistant: () => async () => {} });
+  const first = run(desktop("a"), {
+    task: "keepalive", source: "manual", onSuccess: () => { throw new Error("提示异常"); },
+  });
+  const second = run(desktop("b"), { task: "keepalive", source: "manual" });
+  await flush();
+  assert.equal(run.isRunning("a"), true);
+  assert.deepEqual(calls.filter(([action]) => action === "run"), [["run", "a"]]);
+  t.mock.timers.tick(8_000);
+  assert.equal((await first).status, "completed");
+  await flush();
+  assert.equal(calls.filter(([action]) => action === "exit").length, 1);
+  t.mock.timers.tick(8_000);
+  assert.equal((await second).status, "completed");
+  assert.equal(terminalLogs().length, 2);
+  assert.equal(logStore.getState().logs.filter((log) => log.event === "notification.failed").length, 1);
+});
+
+test("助手准备失败不妨碍预览，跨窗口的 SDK 错误可脱敏后展示", async () => {
+  const { run, app } = fixture({ prepareAssistant: () => { throw new Error("助手初始化失败"); } });
+  const error = runInNewContext('new Error("预览异常 token=fixture-private")');
+  app.desktop.connectDesktop = async () => { throw error; };
+  const result = await run(desktop(), { task: "keepalive", source: "manual" });
+  assert.equal(result.status, "failed");
+  assert.match(result.reason, /只读预览：预览异常 token=\[redacted\]/);
+  assert.match(result.reason, /云智助手：助手初始化失败/);
+  assert.doesNotMatch(JSON.stringify(logStore.getState().logs), /fixture-private/);
+  assert.equal(terminalLogs().length, 1);
+});
+
+test("助手成功时预览清理超时仍隔离迟到请求，不改变本次成功结果", async (t) => {
+  const { run, app } = fixture({ prepareAssistant: () => async () => {} });
+  let deletes = 0;
+  const late = Promise.withResolvers();
+  app.desktop.deleteDesktopConnection = async () => { if (++deletes === 2) await late.promise; };
+  const result = run(desktop(), { task: "keepalive", source: "manual" });
+  await flush();
+  t.mock.timers.tick(8_000);
+  await flush();
+  t.mock.timers.tick(30_000);
+  assert.equal((await result).status, "completed");
+  assert.match(run.blockedReason("desk-1"), /超时请求/);
+  late.resolve();
+  await flush();
+  assert.equal(run.blockedReason("desk-1"), undefined);
+  assert.equal(terminalLogs().length, 1);
+});
+
+test("登录和时长任务只执行预览，相同保持时长也不会触发助手", async (t) => {
+  const { run, calls } = fixture();
+  for (const task of ["point-login", "point-duration"]) {
+    const flight = run(desktop(), { source: "scheduled", task, holdMs: 8_000 });
+    await flush();
+    t.mock.timers.tick(8_000);
+    assert.equal((await flight).status, "completed");
+  }
+  assert.equal(calls.filter(([action]) => action === "run").length, 2);
 });
 
 test("连接被外部操作接管时不清理对方连接", async (t) => {

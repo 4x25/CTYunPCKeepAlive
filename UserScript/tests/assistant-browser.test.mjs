@@ -5,7 +5,7 @@ import { createAssistantFrame, memoryStorage } from "./helpers/assistant-frame.m
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith("/src/utils/assistant.ts")) {
+    if (/\/src\/utils\/assistant(?:-keepalive)?\.ts$/.test(context.parentURL || "")) {
       const stubs = {
         "./env": "export const isElectronClient = false;",
         "./nativeFunctions": "export const setTimeout = (...args) => globalThis.setTimeout(...args); export const clearTimeout = (...args) => globalThis.clearTimeout(...args);",
@@ -36,6 +36,7 @@ registerHooks({
             return win.httpReady && (!options.requireModel || win.modelReady !== false);
           };
           export const sendAssistantMessage = (...args) => globalThis.__browserChat(...args);
+          export const preventPowerStrategy = (...args) => globalThis.__browserKeepalive(...args);
           export const requestAssistantJson = (...args) => globalThis.__browserJson(...args);`,
       };
       if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
@@ -52,7 +53,8 @@ const {
   cancelManualAssistantLogin, checkAssistantLogin, closeAssistantDrawer, refreshAssistantFrame, releaseAssistantFrame,
   invalidateAssistantAccount,
 } = await import("../src/utils/assistant.ts");
-const { fetchTokenSnapshot } = await import("../src/utils/token-api.ts");
+const { fetchTokenSnapshot, receiveTokenTask } = await import("../src/utils/token-api.ts");
+const { prepareAssistantKeepalive } = await import("../src/utils/assistant-keepalive.ts");
 const { installAssistantReceiver } = await import("../src/utils/assistant-bridge.ts");
 const { AssistantHttpError } = await import("../src/utils/assistant-response.ts");
 const { default: useAssistant } = await import("../src/hooks/useAssistant.ts");
@@ -76,6 +78,7 @@ beforeEach((t) => {
   globalThis.__browserBeforePrepareAssistant = undefined;
   globalThis.__browserChat = async () => ({ status: 200, text: "fixture reply", finishReason: "stop", format: "sse", eventCount: 2 });
   globalThis.__browserJson = async () => ({ resultCode: 0, data: {} });
+  globalThis.__browserKeepalive = async () => true;
   fixture = createAssistantFrame(installAssistantReceiver);
   fixture.onNavigate = (url) => url.includes("/cas/logout") ? "https://eaichat.ctyun.cn/chat/#/login" : url;
   fixture.onSubmit = () => setImmediate(() => fixture.loginSuccess());
@@ -895,4 +898,174 @@ test("普通检查期间收到两次强制重登请求，仍复位一次", async
     ensureAssistantSession({ forceReset: true })]);
   assert.equal(fixture.sent.filter((item) => item.data.request?.action === "clearSession").length, 1);
   assert.equal(fixture.loginClicks, 1);
+});
+
+const prepare = (extra = {}) => prepareAssistantKeepalive({
+  id: "internal", objName: "办公电脑", foreignDesktopId: "foreign-uuid", ...extra,
+}, { runId: "test-keepalive", source: "scheduled" });
+const keepaliveMessages = () => fixture.sent.filter((item) => item.data.request?.action === "keepalive");
+
+test("助手保活只把名称、UUID 和截止时间发给已绑定的助手页面，无需聊天模型", async () => {
+  fixture.child.modelReady = false;
+  const before = Date.now();
+  await prepare()();
+  const [sent] = keepaliveMessages();
+  assert.equal(sent.targetOrigin, "https://eaichat.ctyun.cn");
+  assert.ok(sent.data.pageId);
+  const { deadline, ...params } = sent.data.request.params;
+  assert.deepEqual(params, { desktopName: "办公电脑", desktopUuid: "foreign-uuid" });
+  assert.ok(deadline >= before + 30_000 && deadline <= Date.now() + 30_000);
+  assert.equal(fixture.reloads, 0);
+  assert.equal(useAssistant.getState().open, false);
+  globalThis.__browserKeepalive = async () => undefined;
+  await assert.rejects(prepare()(), /成功回执/);
+});
+
+test("缺少 UUID 或排队期间主站账号变化不发起助手登录及请求", async () => {
+  for (const uuid of [undefined, "", "pool-123", "preemption-456"]) {
+    await assert.rejects(prepare({ foreignDesktopId: null, uuid })(), /UUID/);
+  }
+  const queued = prepare();
+  invalidateAssistantAccount();
+  await assert.rejects(queued(), /账号已变化/);
+  assert.equal(fixture.sent.filter((item) => item.data.request).length, 0);
+});
+
+test("官方 SDK 的 uuid 对应原始 foreignDesktopId，优先使用原始字段，保留显示名称", async () => {
+  await prepare({ foreignDesktopId: undefined, uuid: "sdk-uuid" })();
+  await prepare({ uuid: "other" })();
+  assert.deepEqual(keepaliveMessages().map(({ data }) => [data.request.params.desktopUuid, data.request.params.desktopName]),
+    [["sdk-uuid", "办公电脑"], ["foreign-uuid", "办公电脑"]]);
+});
+
+test("助手保活遇到人工验证时静默结束，不弹登录抽屉", async () => {
+  fixture.verificationRequired = true;
+  await assert.rejects(prepare()(), /验证/);
+  assert.equal(useAssistant.getState().open, false);
+  assert.equal(keepaliveMessages().length, 0);
+});
+
+test("保活首次 401 静默重登一次，第二次失败即结束，两次请求共用截止时间", async () => {
+  globalThis.__browserKeepalive = async () => { throw new AssistantHttpError("unauthorized", "失效", 401, true); };
+  await assert.rejects(prepare()(), /失效/);
+  const sent = keepaliveMessages();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].data.request.params.deadline, sent[1].data.request.params.deadline);
+  assert.equal(fixture.loginClicks, 1);
+  assert.equal(useAssistant.getState().open, false);
+});
+
+test("保活 401 等待在途 Token 领取完成，再失效绑定并重登一次", async () => {
+  const started = Promise.withResolvers();
+  const receipt = Promise.withResolvers();
+  globalThis.__browserJson = () => { started.resolve(); return receipt.promise; };
+  const claim = receiveTokenTask(3001, 1);
+  await started.promise;
+  let attempts = 0;
+  globalThis.__browserKeepalive = async () => {
+    if (++attempts === 1) throw new AssistantHttpError("unauthorized", "失效", 401, true);
+    return true;
+  };
+  let bindingDuringLogin;
+  fixture.onSubmit = () => {
+    bindingDuringLogin = localStorage.getItem(bindingKey);
+    setImmediate(() => fixture.loginSuccess());
+  };
+  const operation = prepare()();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1);
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+  assert.ok(!fixture.sent.some((item) => item.data.request?.action === "clearSession"));
+  receipt.resolve({ data: { code: 0, data: true } });
+  await claim;
+  await operation;
+  assert.equal(attempts, 2);
+  assert.equal(bindingDuringLogin, null);
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+  assert.equal(fixture.loginClicks, 1);
+  assert.equal(fixture.sent.filter((item) => item.data.request?.action === "json").length, 1);
+});
+
+test("对话持续超过保活期限时，排队的 401 重登不会中断对话或在结束后补跑", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  globalThis.__browserChat = () => { started.resolve(); return response.promise; };
+  const chat = doMission4();
+  await started.promise;
+  globalThis.__browserKeepalive = async () => { throw new AssistantHttpError("unauthorized", "失效", 401, true); };
+  const expired = assert.rejects(prepare()(), /保活超时/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(keepaliveMessages().length, 1);
+  t.mock.timers.tick(30_000);
+  await expired;
+  response.resolve({ status: 200, text: "fixture reply", finishReason: "stop", format: "sse", eventCount: 2 });
+  await chat;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(!fixture.sent.some((item) => item.data.request?.action === "clearSession"));
+  assert.equal(keepaliveMessages().length, 1);
+  assert.equal(localStorage.getItem(bindingKey), "account-a");
+});
+
+for (const expired of [false, true]) {
+  test(`保活 401 排队期间人工登录成功，${expired ? "已超时则停止" : "复用新会话重试"}，不会退出新会话`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    const started = Promise.withResolvers();
+    const first = Promise.withResolvers();
+    globalThis.__browserKeepalive = () => { started.resolve(); return first.promise; };
+    const operation = prepare()();
+    await started.promise;
+    fixture.child.httpReady = false;
+    const login = ensureAssistantSession({ manual: true });
+    await waitForManualPage();
+    globalThis.__browserKeepalive = async () => true;
+    first.reject(new AssistantHttpError("unauthorized", "失效", 401, true));
+    await new Promise((resolve) => setImmediate(resolve));
+    if (expired) {
+      const timedOut = assert.rejects(operation, /保活超时/);
+      t.mock.timers.tick(30_000);
+      await timedOut;
+    }
+    fixture.child.httpReady = true;
+    await checkAssistantLogin();
+    await login;
+    if (!expired) await operation;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(keepaliveMessages().length, expired ? 1 : 2);
+    assert.equal(localStorage.getItem(bindingKey), "account-a");
+    assert.ok(!fixture.sent.some((item) => item.data.request?.action === "clearSession"));
+  });
+}
+
+test("助手保活等待人工登录超时仅结束本次保活，原登录仍能继续且不会补发", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  fixture.navigate("https://desk.ctyun.cn/cloudB/dy/iam/#/universal/login?scope=password");
+  const login = ensureAssistantSession({ manual: true });
+  await waitForManualPage();
+  const rejected = assert.rejects(prepare()(), /保活超时/);
+  t.mock.timers.tick(30_000);
+  await rejected;
+  assert.equal(useAssistant.getState().open, true);
+  fixture.navigate("https://eaichat.ctyun.cn/chat/#/aichat");
+  await new Promise((resolve) => setImmediate(resolve));
+  await checkAssistantLogin();
+  await login;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(keepaliveMessages().length, 0);
+  assert.equal(useAssistant.getState().status, "ready");
+});
+
+test("助手保活在途切换账号，旧请求迟到的 401 不触发重登", async () => {
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  globalThis.__browserKeepalive = () => { started.resolve(); return pending.promise; };
+  const request = prepare()();
+  await started.promise;
+  globalThis.__browserRevision = "account-b";
+  invalidateAssistantAccount();
+  await ensureAssistantSession();
+  pending.reject(new AssistantHttpError("unauthorized", "失效", 401, true));
+  await assert.rejects(request, /账号已变化/);
+  assert.equal(fixture.loginClicks, 0);
+  assert.equal(localStorage.getItem(bindingKey), "account-b");
 });

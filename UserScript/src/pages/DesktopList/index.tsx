@@ -30,7 +30,6 @@ import {
   invalidateAssistantSession,
 } from "../../utils/assistant";
 import { createRunId, logger, type TriggerSource } from "../../utils/logger";
-import type { KeepaliveOptions } from "../../utils/keepalive-task";
 import type { IDesktopListItem } from "../../types/ctyun";
 import "./index.less";
 
@@ -124,21 +123,20 @@ const DesktopList: FC<{}> = ({}) => {
     refreshToken: tasks.refreshToken,
   });
 
-  const runDesktop = async (desktop: IDesktopListItem, options: KeepaliveOptions) => {
-    if (runKeepalive.blockedReason(desktop.id)) {
-      const result = await runKeepalive(desktop, options);
-      if (options.source === "manual") message.info(`【${desktop.objName}】${result.reason}`);
-      return result;
-    }
-    const result = await runKeepalive(desktop, options);
-    if (result.status === "completed") {
-      message.success(`【${desktop.objName}】保活完成`);
-    } else if (result.status === "unconfirmed") {
-      message.warning(`【${desktop.objName}】流程已结束，连接结果待确认`);
+  const runDesktop = async (desktop: IDesktopListItem, source: TriggerSource, batchId?: string) => {
+    const result = await runKeepalive(desktop, {
+      task: "keepalive", source, batchId,
+      onSuccess: () => {
+        if (mounted.current) message.success(`【${desktop.objName}】保活完成`);
+      },
+    });
+    if (!mounted.current) return result;
+    if (result.status === "skipped" && source === "manual") {
+      message.info(`【${desktop.objName}】${result.reason}`);
     } else if (result.status === "failed") {
       notification.error({
-        title: `【${desktop.objName}】保活流程失败`,
-        description: `任务：${result.runId}\n详细原因及失败阶段见运行日志`,
+        title: `【${desktop.objName}】保活失败`,
+        description: `${result.reason}\n任务：${result.runId}`,
         duration: 0,
         styles: { description: { whiteSpace: "pre-wrap" } },
       });
@@ -146,7 +144,7 @@ const DesktopList: FC<{}> = ({}) => {
     return result;
   };
 
-  const runBatch = async (source: TriggerSource, holdMs?: number) => {
+  const runBatch = async (source: TriggerSource) => {
     if (!mounted.current) return;
     if (automation.isKeepaliveBusy()) {
       logger.info("scheduler", "batch.waiting", "自动续命任务执行中，等待结束后补跑本轮保活", {
@@ -195,14 +193,12 @@ const DesktopList: FC<{}> = ({}) => {
       return;
     }
     logger.info("scheduler", "batch.started", "开始批量保活", context);
-    const results = await Promise.all(targets.map((desktop) => runDesktop(desktop, { source, holdMs, batchId })));
+    const results = await Promise.all(targets.map((desktop) => runDesktop(desktop, source, batchId)));
     const failed = results.filter((result) => result.status === "failed").length;
-    const unconfirmed = results.filter((result) => result.status === "unconfirmed").length;
-    logger[failed || unconfirmed ? "warn" : "info"]("scheduler", "batch.completed", "本轮保活结束", {
+    logger[failed ? "warn" : "info"]("scheduler", "batch.completed", "本轮保活结束", {
       ...context,
       completed: results.filter((result) => result.status === "completed").length,
       failed,
-      unconfirmed,
       durationMs: Date.now() - startedAt,
     });
   };
@@ -305,7 +301,7 @@ const DesktopList: FC<{}> = ({}) => {
           desktops={data}
           loading={loading}
           runningIds={runningIds}
-          onRun={(item) => { void runDesktop(item, { source: "manual" }); }}
+          onRun={(item) => { void runDesktop(item, "manual"); }}
         />
       ),
     },

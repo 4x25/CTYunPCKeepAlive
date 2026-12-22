@@ -10,7 +10,7 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { isAssistantHttpReady, requestAssistantJson, sendAssistantMessage } = await import("../src/utils/assistant-http.ts");
+const { isAssistantHttpReady, preventPowerStrategy, requestAssistantJson, sendAssistantMessage } = await import("../src/utils/assistant-http.ts");
 const { TOKEN_TASKS_PATH, TOKEN_USAGE_PATH } = await import("../src/utils/assistant-auth.ts");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -353,4 +353,64 @@ test("HTTP 与响应读取有统一超时，未知结果不伪装为鉴权重试
   second.win.fetch = async () => new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
   await assert.rejects(sendAssistantMessage(second.win, "fixture question", { timeoutMs: 5 }),
     (error) => error.kind === "timeout");
+});
+
+const keepaliveParams = () => ({ desktopName: "办公电脑🖥️ +/", desktopUuid: "desktop-uuid", deadline: Date.now() + 30_000 });
+
+test("保活直接使用助手域固定地址、UTF-8 名称与桌面 UUID，独立于聊天模型和营销网关", async () => {
+  const { win, store } = esmFixture();
+  delete store.getters["industry/curIndustryModel"];
+  const params = keepaliveParams();
+  win.fetch = async function (value, init) {
+    assert.equal(this, win);
+    const url = new URL(value);
+    assert.equal(url.origin + url.pathname, "https://eaichat.ctyun.cn/api/v3/openclaw-hub/desktops/prevent-power-strategy");
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      desktopName: Buffer.from(params.desktopName, "utf8").toString("base64"),
+      desktopUuid: "desktop-uuid", sourceType: "0",
+    });
+    assert.equal(init.method, "GET");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.redirect, "error");
+    assert.deepEqual(init.headers, { Accept: "application/json", "YL-Authorization": "Bearer fixture-token" });
+    return Response.json({ code: 0 });
+  };
+  assert.equal(await preventPowerStrategy(win, params), true);
+  win.fetch = async () => Response.json({ code: "0" });
+  assert.equal(await preventPowerStrategy(win, params), true);
+});
+
+test("助手保活仅接受 HTTP 200 和明确的顶层成功码，只有 HTTP 401 可重试", async () => {
+  const { win } = fixture();
+  for (const [status, body, kind] of [
+    [401, "", "unauthorized"], [502, "", "http"], [201, '{"code":0}', "http"],
+    [200, "", "protocol"], [200, "not json", "protocol"], [200, "null", "protocol"],
+    [200, '{"success":true,"resultCode":0,"data":{"code":0}}', "protocol"],
+    [200, '{"code":null}', "protocol"], [200, '{"code":false}', "protocol"], [200, '{"code":""}', "protocol"],
+    [200, '{"code":1001}', "business"], [200, '{"code":1003,"message":"fixture-private"}', "business"],
+    [200, '{"code":401}', "business"], [200, '{"code":40010}', "business"],
+  ]) {
+    win.fetch = async () => new Response(body, { status });
+    await assert.rejects(preventPowerStrategy(win, keepaliveParams()), (error) => {
+      assert.equal(error.kind, kind);
+      assert.equal(error.retryableAuth, status === 401);
+      assert.doesNotMatch(error.message, /fixture-private/);
+      return true;
+    });
+  }
+});
+
+test("助手保活的请求及响应读取都受剩余期限约束，已超时则不发请求", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+  const { win } = fixture();
+  let calls = 0;
+  win.fetch = async () => ++calls === 1 ? new Promise(() => {}) : new Response(new ReadableStream());
+  for (const remaining of [0, 5, 10]) {
+    const rejected = assert.rejects(preventPowerStrategy(win, { ...keepaliveParams(), deadline: Date.now() + remaining }),
+      (error) => error.kind === "timeout" && !error.retryableAuth);
+    await flush();
+    t.mock.timers.tick(remaining);
+    await rejected;
+  }
+  assert.equal(calls, 2);
 });

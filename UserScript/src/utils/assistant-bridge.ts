@@ -21,7 +21,7 @@ export interface AssistantCredentialMessage {
   ciphertext?: string;
 }
 const clients = new WeakMap<HTMLIFrameElement, AssistantFrameClient>();
-const actions = new Set(["state", "reload", "startLogin", "submitLogin", "clearSession", "chat", "json"]);
+const actions = new Set(["state", "reload", "startLogin", "submitLogin", "clearSession", "chat", "json", "keepalive"]);
 
 interface BridgeError {
   message: string;
@@ -480,7 +480,9 @@ export class AssistantFrameClient {
       throw new Error("助手页面已变化，请重试");
     }
     const requestId = crypto.randomUUID();
-    const timeoutMs = stateRequest ? 1_000 : request.action === "chat" ? 125_000 : 20_000;
+    const timeoutMs = stateRequest ? 1_000 : request.action === "chat" ? 125_000 :
+      request.action === "keepalive" ? request.params.deadline - Date.now() : 20_000;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new AssistantHttpError("timeout", "助手保活超时");
     const result = await new Promise<unknown>((resolve, reject) => {
       const complete = (value: unknown, error?: Error) => {
         clearTimeout(timer);

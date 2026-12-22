@@ -16,7 +16,11 @@ registerHooks({
            export const prepareAssistantCredentials = async () => () => true;`,
         "./assistant-http": `import { AssistantHttpError } from ${JSON.stringify(new URL("../src/utils/assistant-response.ts", import.meta.url).href)};
           export const isAssistantHttpReady = (win) => win.document.fixtureSessionReady;
-          export const requestAssistantJson = async () => ({});
+           export const requestAssistantJson = async () => ({});
+           export const preventPowerStrategy = async (win, params) => {
+             globalThis.__assistantSessionTest.keepalive = { win, params };
+             return true;
+           };
           export async function sendAssistantMessage() {
             const runtime = globalThis.__assistantSessionTest;
             runtime.sent.push(runtime.revision);
@@ -37,6 +41,7 @@ registerHooks({
 });
 const {
   doMission4, ensureAssistantSession, handleAssistantMessage, cancelManualAssistantLogin, checkAssistantLogin,
+  requestAssistantFrameKeepalive,
 } = await import("../src/utils/assistant.ts");
 const { default: useAssistant } = await import("../src/hooks/useAssistant.ts");
 const originals = new Map(["document", "location", "localStorage"].map((key) => [key, globalThis[key]]));
@@ -145,6 +150,16 @@ afterEach(() => {
     else globalThis[key] = value;
   }
   delete globalThis.__assistantSessionTest;
+});
+
+test("Electron 在已绑定助手文档内执行保活，拒绝跨文档沿用旧绑定", async () => {
+  await ensureAssistantSession({ silent: true });
+  const params = { desktopName: "电脑", desktopUuid: "fixture", deadline: Date.now() + 30_000 };
+  await requestAssistantFrameKeepalive(params);
+  assert.equal(runtime.keepalive.win, runtime.win);
+  assert.deepEqual(runtime.keepalive.params, params);
+  runtime.document = runtime.makeDocument();
+  await assert.rejects(requestAssistantFrameKeepalive(params), /页面已变化/);
 });
 
 test("同账号并发任务共享结果，只发送一次", async () => {

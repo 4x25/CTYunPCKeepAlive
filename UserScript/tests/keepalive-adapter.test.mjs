@@ -15,6 +15,7 @@ registerHooks({
         "$": windowModule,
         "./env": asModule("export const isElectronClient = false;"),
         "./assistant": asModule("export const doMission4 = async () => {};"),
+        "./assistant-keepalive": asModule("export const prepareAssistantKeepalive = (desktop) => async () => globalThis.__assistantCalled(desktop.id);"),
       };
       if (replacements[specifier]) return { url: replacements[specifier], shortCircuit: true };
     }
@@ -161,6 +162,8 @@ test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与
   const listeners = new Set();
   const calls = [];
   const configs = [];
+  globalThis.__assistantCalled = (id) => calls.push(`assistant:${id}`);
+  t.after(() => { delete globalThis.__assistantCalled; });
   const client = {
     context: "",
     onClinkStateChange: {
@@ -186,12 +189,13 @@ test("生产保活适配器使用真实 nativeFunctions 导出，完成计时与
   };
   const flight = runKeepalive(
     { id: "adapter-test", objName: "测试桌面", useStatus: "25", useStatusText: "运行中" },
-    { source: "manual" },
+    { task: "keepalive", source: "manual" },
   );
   await new Promise((resolve) => setImmediate(resolve));
   t.mock.timers.tick(8000);
   assert.equal((await flight).status, "completed");
   assert.equal(calls.filter((call) => call === "run").length, 1);
+  assert.equal(calls.filter((call) => call === "assistant:adapter-test").length, 1);
   assert.equal(configs[0].deviceType, 100);
   assert.equal(configs[0].displayOnly, true);
   assert.equal(calls.filter((call) => call === "delete").length, 2);

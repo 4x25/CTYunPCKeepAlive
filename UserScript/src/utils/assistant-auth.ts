@@ -4,6 +4,14 @@ export const ASSISTANT_ORIGIN = "https://eaichat.ctyun.cn";
 export const IAM_ORIGIN = "https://desk.ctyun.cn";
 export const ASSISTANT_FRAME_ID = "CTYunPCKeepAlive-assistant";
 
+export const ASSISTANT_KEEPALIVE_TIMEOUT_MS = 30_000;
+export interface AssistantKeepaliveParams {
+  desktopName: string;
+  desktopUuid: string;
+  /** 主站与 iframe 共享的绝对截止时间，包含会话检查与重试。 */
+  deadline: number;
+}
+
 export const TOKEN_USAGE_PATH = "/ai/portal/v1/platform/cp/usage/summry";
 export const TOKEN_TASKS_PATH = "/ai/portal/v1/cp/mgr/api/openApi/marketing/api/userPoints/getTaskList";
 export const TOKEN_RECEIVE_PATH = "/ai/portal/v1/cp/mgr/api/openApi/marketing/api/userPoints/receivePointsV2";

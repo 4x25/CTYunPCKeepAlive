@@ -153,12 +153,16 @@ export default function useTaskAutomation({
     for (const desktop of targets) {
       if (!alive.current) throw new Error("页面已关闭，续命已停止");
       const result = await runKeepalive(desktop, {
+        task: "point-login",
         source,
         holdMs: LOGIN_HOLD_MS,
         batchId,
       });
-      if (result.status === "completed" || result.status === "unconfirmed") {
-        return { message: `已在【${desktop.objName}】执行续命` };
+      if (result.status === "unconfirmed") {
+        return { message: `已执行【${desktop.objName}】只读预览，连接结果待确认` };
+      }
+      if (result.status === "completed") {
+        return { message: `已连接【${desktop.objName}】进行只读预览` };
       }
       if (result.status === "failed") lastError = result.error;
       else if (result.status === "skipped") lastError = new Error(result.reason || "续命被跳过");
@@ -264,24 +268,21 @@ export default function useTaskAutomation({
     pollTimer = nativeSetTimeout(() => void tick(), DURATION_POLL_MS);
 
     const startKeepalive = async (desktop: IDesktopListItem, holdMs: number) => {
-      let result = await runKeepalive(desktop, {
+      const preview = () => runKeepalive(desktop, {
+        task: "point-duration",
         source,
         holdMs,
         batchId,
         stopSignal: controller.signal,
       });
-      /* 自动保活可能刚占用该桌面；短暂等待前一台的 8 秒连接结束再重试。 */
+      let result = await preview();
+      /* 自动保活可能刚占用该桌面，短暂等待连接结束再重试。 */
       for (let attempt = 0;
         result.status === "skipped" && result.reason === KEEPALIVE_BUSY_REASON &&
         attempt < 20 && !controller.signal.aborted;
         attempt++) {
         await wait(500);
-        result = await runKeepalive(desktop, {
-          source,
-          holdMs,
-          batchId,
-          stopSignal: controller.signal,
-        });
+        result = await preview();
       }
       return result;
     };

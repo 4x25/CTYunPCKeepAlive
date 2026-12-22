@@ -9,6 +9,10 @@ export enum UseStatus {
 export interface IDesktopListItem {
   id: string;
   objName: string;
+  desktopName?: string;
+  /** 官方 SDK 将普通桌面的 foreignDesktopId 映射为 uuid。 */
+  uuid?: string | null;
+  foreignDesktopId?: string | null;
   desktopCode: string;
   useStatus: UseStatus;
   useStatusText: string;
