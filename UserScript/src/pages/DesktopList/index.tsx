@@ -64,9 +64,9 @@ const DesktopPanel: FC<{
 const DesktopList: FC<{}> = ({}) => {
   const { message, notification, modal } = App.useApp();
   const { interval, setInterval } = useSettings();
-  const tasks = useTasksDashboard();
-  const version = useVersionUpdate();
   const [activeTab, setActiveTab] = useState<WorkbenchTabKey>("desktop");
+  const tasks = useTasksDashboard(activeTab);
+  const version = useVersionUpdate();
   const runningIds = useStore(runKeepalive.runningDesktops);
   const previousList = useRef<string | undefined>(undefined);
   const previousListError = useRef<string | undefined>(undefined);
@@ -119,6 +119,7 @@ const DesktopList: FC<{}> = ({}) => {
   const automation = useTaskAutomation({
     desktops: data,
     keepaliveIntervalMs: interval * 60_000,
+    activeTab,
     refreshPoints: tasks.refreshPoints,
     refreshToken: tasks.refreshToken,
   });

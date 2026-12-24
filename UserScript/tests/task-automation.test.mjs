@@ -15,11 +15,13 @@ const {
   durationChunkMs,
   durationHoldMs,
   pointTaskCanRun,
+  pointDailyTasksComplete,
   pointTaskIsComplete,
   pointTaskKey,
   pointTaskKind,
   pointTaskNeedsAction,
   tokenTaskIsComplete,
+  tokenDailyTasksComplete,
   tokenTaskKey,
   tokenTaskKind,
   tokenTaskNeedsAction,
@@ -139,4 +141,23 @@ test("Token 任务可执行状态区分每日签到与连续 7 天奖励", () =>
   assert.equal(tokenTaskIsComplete({ ...weekly, status: 2 }), true);
   assert.equal(tokenTaskIsComplete({ ...weekly, status: 0, canReceive: false }), false);
   assert.equal(tokenTaskIsComplete(weekly), false);
+});
+
+test("每日任务全部完成后停止当天的面板自动刷新判断", () => {
+  assert.equal(pointDailyTasksComplete([]), false, "没有任务数据时不能判定当天已完成");
+  assert.equal(pointDailyTasksComplete([
+    durationTask({ currentProgress: 3600 }),
+    durationTask({ taskDefId: 1105, taskCalendarType: 3, currentProgress: 0 }),
+  ]), true, "非每日任务不影响今日完成状态");
+  assert.equal(pointDailyTasksComplete([
+    durationTask({ currentProgress: 3600 }),
+    durationTask({ taskDefId: 1002, taskDefName: "登录", currentProgress: 0, totalProgress: 1 }),
+  ]), false, "仍有未完成的每日任务时继续刷新");
+
+  assert.equal(tokenDailyTasksComplete([]), false, "没有每日签到数据时不能判定当天已完成");
+  assert.equal(tokenDailyTasksComplete([
+    tokenTask({ canReceive: false }),
+    tokenTask({ taskDefId: 3002, taskDefName: "连续7天签到", canReceive: true }),
+  ]), true, "连续 7 天奖励不影响今日签到完成状态");
+  assert.equal(tokenDailyTasksComplete([tokenTask()]), false);
 });

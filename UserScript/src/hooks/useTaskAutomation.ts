@@ -31,8 +31,8 @@ import type { IDesktopListItem } from "../types/ctyun";
 import type { PointTask, PointsSnapshot, TokenSnapshot } from "../types/dashboard";
 
 const LOGIN_HOLD_MS = 8_000;
-/** 任务时长按在线分钟级统计，10 秒复查足够及时，也避免请求过密。 */
-const DURATION_POLL_MS = 10_000;
+/** 任务时长按在线分钟级统计，每分钟复查一次，避免请求过密。 */
+const DURATION_POLL_MS = 60_000;
 /** 自动任务检查间隔：没有时间窗口，按固定间隔检查未完成任务。 */
 const AUTO_TASK_TICK_MS = 10 * 60_000;
 
@@ -59,6 +59,7 @@ export interface TaskAutomationControls {
 interface Options {
   desktops?: IDesktopListItem[];
   keepaliveIntervalMs: number;
+  activeTab: string;
   refreshPoints: (options?: { quiet?: boolean }) => Promise<PointsSnapshot | null>;
   refreshToken: (options?: { silent?: boolean; quiet?: boolean }) => Promise<TokenSnapshot | null>;
 }
@@ -78,6 +79,7 @@ function isOutcomeWarning(outcome: TokenCheckinOutcome): boolean {
 export default function useTaskAutomation({
   desktops,
   keepaliveIntervalMs,
+  activeTab,
   refreshPoints,
   refreshToken,
 }: Options): TaskAutomationControls {
@@ -92,6 +94,7 @@ export default function useTaskAutomation({
   const sdkTaskBusy = useRef(false);
   const activeControllers = useRef<Set<AbortController>>(new Set());
   const delayedPointRefreshTimers = useRef<Set<number>>(new Set());
+  const activeTabRef = useRef(activeTab);
   const alive = useRef(true);
   const runPointTaskRef = useRef<(taskDefId: number, source?: TriggerSource, options?: TaskRunOptions) => Promise<TaskRunResult>>(
     () => Promise.resolve("skipped"),
@@ -104,6 +107,7 @@ export default function useTaskAutomation({
 
   desktopRef.current = desktops;
   autoTasksRef.current = autoTasks;
+  activeTabRef.current = activeTab;
   refreshPointsRef.current = refreshPoints;
   refreshTokenRef.current = refreshToken;
   const desktopReady = desktops !== undefined;
@@ -215,7 +219,11 @@ export default function useTaskAutomation({
     let lastError: unknown;
 
     const pollOnce = (): Promise<boolean> => {
-      if (controller.signal.aborted) return Promise.resolve(false);
+      if (
+        controller.signal.aborted ||
+        document.visibilityState !== "visible" ||
+        activeTabRef.current !== "points"
+      ) return Promise.resolve(false);
       if (pollFlight) return pollFlight;
       const flight = (async () => {
         try {
@@ -247,7 +255,7 @@ export default function useTaskAutomation({
 
     const tick = async () => {
       if (pollingStopped || controller.signal.aborted) return;
-      if (document.visibilityState !== "visible") {
+      if (document.visibilityState !== "visible" || activeTabRef.current !== "points") {
         pollTimer = nativeSetTimeout(() => void tick(), DURATION_POLL_MS);
         return;
       }

@@ -4,10 +4,16 @@ import { fetchPointsSnapshot } from "../utils/points-api";
 import { createTokenDashboard, emptyTokenView, type TokenView } from "../utils/token-dashboard";
 import { pageWindow } from "../utils/page-window";
 import { logger } from "../utils/logger";
+import { pointDailyTasksComplete, tokenDailyTasksComplete } from "../utils/task-automation";
 import type { PointsSnapshot, TokenSnapshot } from "../types/dashboard";
 
-const AUTO_REFRESH_MS = 10 * 60 * 1000;
+const AUTO_REFRESH_MS = 60 * 60 * 1000;
 const EMPTY_POINTS: PointsSnapshot = { pointsList: [], tasks: [], updatedDate: 0 };
+
+function localDateKey(timestamp = Date.now()): string {
+  const date = new Date(timestamp);
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+}
 
 function messageOf(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
@@ -22,7 +28,7 @@ export interface TasksDashboardState extends TokenView {
   loginAssistant: () => Promise<void>;
 }
 
-export default function useTasksDashboard(): TasksDashboardState {
+export default function useTasksDashboard(activeTab: string): TasksDashboardState {
   const [points, setPoints] = useState<PointsSnapshot>(EMPTY_POINTS);
   const [tokenView, setTokenView] = useState(emptyTokenView);
   const [{ start, refreshToken, loginAssistant }] = useState(() =>
@@ -32,6 +38,10 @@ export default function useTasksDashboard(): TasksDashboardState {
   const [pointsError, setPointsError] = useState<string | null>(null);
   const pointsFlight = useRef<Promise<PointsSnapshot | null> | null>(null);
   const lastPointsError = useRef<string | undefined>(undefined);
+  const pointsCompleteDate = useRef<string | null>(null);
+  const tokenCompleteDate = useRef<string | null>(null);
+  const lastPointsRefreshDate = useRef(localDateKey());
+  const lastTokenRefreshDate = useRef(localDateKey());
 
   const refreshPoints = useCallback((options: { quiet?: boolean } = {}) => {
     if (pointsFlight.current) return pointsFlight.current;
@@ -39,6 +49,9 @@ export default function useTasksDashboard(): TasksDashboardState {
     const flight = fetchPointsSnapshot()
       .then((snapshot) => {
         setPoints(snapshot);
+        if (pointDailyTasksComplete(snapshot.tasks)) {
+          pointsCompleteDate.current = localDateKey(snapshot.updatedDate);
+        }
         setPointsError(null);
         lastPointsError.current = undefined;
         return snapshot;
@@ -63,14 +76,31 @@ export default function useTasksDashboard(): TasksDashboardState {
   useEffect(() => start(pageWindow.__APP__?.auth), [start]);
 
   useEffect(() => {
+    if (tokenView.token.updatedDate > 0 && tokenDailyTasksComplete(tokenView.token.tasks)) {
+      tokenCompleteDate.current = localDateKey(tokenView.token.updatedDate);
+    }
+  }, [tokenView.token]);
+
+  useEffect(() => {
     void refreshPoints();
   }, [refreshPoints]);
 
   useInterval(() => {
-    if (document.hidden) return;
-    void refreshPoints();
-    void refreshToken({ silent: true });
-  }, AUTO_REFRESH_MS);
+    const today = localDateKey();
+    if (activeTab === "points") {
+      const crossedDay = lastPointsRefreshDate.current !== today;
+      lastPointsRefreshDate.current = today;
+      if (crossedDay || !document.hidden) {
+        if (crossedDay || pointsCompleteDate.current !== today) void refreshPoints();
+      }
+    } else if (activeTab === "token") {
+      const crossedDay = lastTokenRefreshDate.current !== today;
+      lastTokenRefreshDate.current = today;
+      if (crossedDay || !document.hidden) {
+        if (crossedDay || tokenCompleteDate.current !== today) void refreshToken({ silent: true });
+      }
+    }
+  }, activeTab === "points" || activeTab === "token" ? AUTO_REFRESH_MS : undefined);
 
   return {
     points,

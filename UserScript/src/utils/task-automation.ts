@@ -73,6 +73,12 @@ export function pointTaskNeedsAction(
   return task.status === 0 && !pointTaskIsComplete(task);
 }
 
+/** 积分面板的每日任务全部完成时，当天无需继续自动刷新。 */
+export function pointDailyTasksComplete(tasks: readonly PointTask[]): boolean {
+  const dailyTasks = tasks.filter((task) => task.taskCalendarType === 5 && task.status !== 3);
+  return dailyTasks.length > 0 && dailyTasks.every(pointTaskIsComplete);
+}
+
 /** 每台云电脑分摊任务剩余时长，并额外加 1 分钟容错。 */
 export function durationHoldMs(
   task: Pick<PointTask, "taskDefId" | "taskDefName" | "currentProgress" | "totalProgress">,
@@ -126,4 +132,10 @@ export function tokenTaskIsComplete(
   if (kind === "daily") return !task.canReceive;
   if (kind === "weekly") return task.status === 2;
   return false;
+}
+
+/** Token 面板按每日签到判断；连续 7 天奖励不影响当天是否完成。 */
+export function tokenDailyTasksComplete(tasks: readonly TokenTask[]): boolean {
+  const dailyTasks = tasks.filter((task) => task.taskDefId === TOKEN_DAILY_TASK_ID && task.status !== 3);
+  return dailyTasks.length > 0 && dailyTasks.every(tokenTaskIsComplete);
 }
