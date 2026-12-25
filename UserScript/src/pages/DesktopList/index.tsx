@@ -84,7 +84,7 @@ const DesktopList: FC<{}> = ({}) => {
   const { loading, data, refresh: refreshDesktop } = useRequest(
     desktopList.load,
     {
-      pollingInterval: 60 * 60 * 1000,
+      pollingInterval: activeTab === "desktop" ? 60 * 60 * 1000 : undefined,
       pollingWhenHidden: false,
       refreshOnWindowFocus: true,
       onSuccess: (desktops) => {
@@ -337,7 +337,11 @@ const DesktopList: FC<{}> = ({}) => {
       <Tabs
         className="workbench__tabs"
         activeKey={activeTab}
-        onChange={(key) => setActiveTab(key as WorkbenchTabKey)}
+        onChange={(key) => {
+          const nextTab = key as WorkbenchTabKey;
+          setActiveTab(nextTab);
+          if (nextTab === "desktop" && activeTab !== "desktop") void refreshDesktop();
+        }}
         items={tabItems}
         tabBarExtraContent={{
           right: (
