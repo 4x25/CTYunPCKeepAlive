@@ -123,6 +123,7 @@ const DesktopList: FC<{}> = ({}) => {
 
   const automation = useTaskAutomation({
     desktops: data,
+    points: tasks.points,
     keepaliveIntervalMs: interval * 60_000,
     activeTab,
     refreshPoints: tasks.refreshPoints,

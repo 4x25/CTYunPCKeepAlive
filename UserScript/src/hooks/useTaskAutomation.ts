@@ -45,6 +45,7 @@ export type TaskRunResult = "completed" | "partial" | "failed" | "skipped" | "de
 
 interface TaskRunOptions {
   quiet?: boolean;
+  confirmedPoints?: PointsSnapshot;
 }
 
 export interface TaskAutomationControls {
@@ -58,6 +59,7 @@ export interface TaskAutomationControls {
 
 interface Options {
   desktops?: IDesktopListItem[];
+  points: PointsSnapshot;
   keepaliveIntervalMs: number;
   activeTab: string;
   refreshPoints: (options?: { quiet?: boolean }) => Promise<PointsSnapshot | null>;
@@ -66,6 +68,15 @@ interface Options {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "任务执行失败";
+}
+
+function isCurrentLocalDay(timestamp: number): boolean {
+  if (!timestamp) return false;
+  const cached = new Date(timestamp);
+  const today = new Date();
+  return cached.getFullYear() === today.getFullYear() &&
+    cached.getMonth() === today.getMonth() &&
+    cached.getDate() === today.getDate();
 }
 
 function wait(ms: number): Promise<void> {
@@ -78,6 +89,7 @@ function isOutcomeWarning(outcome: TokenCheckinOutcome): boolean {
 
 export default function useTaskAutomation({
   desktops,
+  points,
   keepaliveIntervalMs,
   activeTab,
   refreshPoints,
@@ -88,6 +100,7 @@ export default function useTaskAutomation({
   const [runningKeys, setRunningKeys] = useState<Set<string>>(() => new Set());
   const runningRef = useRef<Set<string>>(new Set());
   const desktopRef = useRef(desktops);
+  const pointsRef = useRef(points);
   const autoTasksRef = useRef(autoTasks);
   const autoRunning = useRef(false);
   const checkinFlight = useRef<Promise<TaskRunResult> | null>(null);
@@ -106,6 +119,7 @@ export default function useTaskAutomation({
   const refreshTokenRef = useRef(refreshToken);
 
   desktopRef.current = desktops;
+  pointsRef.current = points;
   autoTasksRef.current = autoTasks;
   activeTabRef.current = activeTab;
   refreshPointsRef.current = refreshPoints;
@@ -406,7 +420,9 @@ export default function useTaskAutomation({
     const startedAt = Date.now();
     let taskName = `任务 ${taskDefId}`;
     try {
-      const snapshot = await refreshPoints({ quiet: true });
+      const snapshot = options.confirmedPoints
+        ? options.confirmedPoints
+        : await refreshPoints({ quiet: true });
       if (!snapshot) throw new Error("积分任务状态获取失败");
       const task = snapshot.tasks.find((item) => item.taskDefId === taskDefId);
       if (!task) {
@@ -611,19 +627,35 @@ export default function useTaskAutomation({
       let allCompleted = true;
       logger.info("scheduler", "task.auto.started", "开始检查自动任务");
       try {
-        const points = await refreshPointsRef.current({ quiet: true });
-        if (!points) {
-          logger.warn("scheduler", "task.auto.points_unavailable", "积分任务状态获取失败，稍后重试");
-          return;
-        }
-        const candidates = points.tasks.filter((task) =>
-          pointTaskCanRun(task.taskDefId) &&
-          pointTaskNeedsAction(task) &&
-          autoTasksRef.current[pointTaskKey(task.taskDefId)] === true
+        const enabledPointTaskIds = new Set(
+          Object.entries(autoTasksRef.current).flatMap(([key, enabled]) => {
+            if (!enabled || !key.startsWith("point:")) return [];
+            const taskDefId = Number(key.slice("point:".length));
+            return Number.isFinite(taskDefId) && pointTaskCanRun(taskDefId) ? [taskDefId] : [];
+          }),
         );
-        for (const task of candidates) {
-          const result = await runPointTaskRef.current(task.taskDefId, "scheduled");
-          if (result === "failed" || result === "partial" || result === "deferred") allCompleted = false;
+        if (enabledPointTaskIds.size > 0) {
+          const cachedPoints = pointsRef.current;
+          const cachedCandidates = cachedPoints.tasks.filter((task) =>
+            enabledPointTaskIds.has(task.taskDefId) && pointTaskNeedsAction(task)
+          );
+          const pointsNeedConfirmation = !isCurrentLocalDay(cachedPoints.updatedDate) || cachedCandidates.length > 0;
+          if (pointsNeedConfirmation) {
+            const confirmedPoints = await refreshPointsRef.current({ quiet: true });
+            if (!confirmedPoints) {
+              logger.warn("scheduler", "task.auto.points_unavailable", "积分任务状态获取失败，稍后重试");
+              return;
+            }
+            const candidates = confirmedPoints.tasks.filter((task) =>
+              enabledPointTaskIds.has(task.taskDefId) && pointTaskNeedsAction(task)
+            );
+            for (const task of candidates) {
+              const result = await runPointTaskRef.current(task.taskDefId, "scheduled", {
+                confirmedPoints,
+              });
+              if (result === "failed" || result === "partial" || result === "deferred") allCompleted = false;
+            }
+          }
         }
         const token = await refreshTokenRef.current({ silent: true, quiet: true });
         if (!token) {
