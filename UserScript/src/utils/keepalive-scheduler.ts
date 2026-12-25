@@ -5,12 +5,13 @@ interface SchedulerOptions {
   page: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
   now?: () => number;
   onChange: (state: { percent: number; running: boolean }) => void;
+  onSchedule?: (nextAt: number | undefined) => void;
   onEnd: () => void | Promise<void>;
 }
 
 /** 每轮按单调时钟计时，页面可见时才刷新进度。 */
 export function createKeepaliveScheduler({
-  timers, page, now = () => performance.now(), onChange, onEnd,
+  timers, page, now = () => performance.now(), onChange, onSchedule, onEnd,
 }: SchedulerOptions) {
   let intervalMinutes: number | undefined;
   let running = false;
@@ -21,7 +22,8 @@ export function createKeepaliveScheduler({
     const intervalMs = intervalMinutes * 60_000;
     const startedAt = now();
     const deadline = startedAt + intervalMs;
-    const schedule = { intervalMinutes, expectedAt: new Date(Date.now() + intervalMs).toISOString() };
+    const nextAt = Date.now() + intervalMs;
+    const schedule = { intervalMinutes, expectedAt: new Date(nextAt).toISOString() };
     let wakeTimer: number;
     let progressTimer: number | undefined;
     let cancelled = false;
@@ -92,6 +94,7 @@ export function createKeepaliveScheduler({
     wakeTimer = timers.setTimeout(wake, intervalMs);
     page.addEventListener("visibilitychange", onVisibilityChange);
     onChange({ percent: 0, running: false });
+    onSchedule?.(nextAt);
     updateProgressTimer();
     logger.info("scheduler", "schedule.ready", "已安排下一轮自动保活", schedule);
   }
@@ -99,6 +102,7 @@ export function createKeepaliveScheduler({
   function start(minutes: number) {
     cancelCountdown?.();
     intervalMinutes = Number.isFinite(minutes) && minutes > 0 ? minutes : undefined;
+    if (intervalMinutes === undefined) onSchedule?.(undefined);
     beginCycle();
   }
 

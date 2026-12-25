@@ -37,6 +37,11 @@ type WorkbenchTabKey = "desktop" | "points" | "token" | "settings";
 
 const BATCH_WAIT_LIMIT_MS = 60 * 60_000;
 
+function formatKeepaliveTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
 const DesktopPanel: FC<{
   desktops?: IDesktopListItem[];
   loading: boolean;
@@ -204,9 +209,14 @@ const DesktopList: FC<{}> = ({}) => {
     });
   };
 
-  const { percent: countdownPercent, running: countdownRunning } = useKeepaliveCountdown(
+  const { percent: countdownPercent, running: countdownRunning, nextAt: nextKeepaliveAt } = useKeepaliveCountdown(
     interval, () => runBatch("scheduled"),
   );
+  const keepaliveTooltip = countdownRunning
+    ? "本轮保活执行中，下轮时间将在本轮完成后确定"
+    : nextKeepaliveAt
+      ? `预计下轮保活：${formatKeepaliveTime(nextKeepaliveAt)}`
+      : "保活计时尚未开始";
 
   useEffect(() => {
     const app = document.getElementById("app");
@@ -286,16 +296,20 @@ const DesktopList: FC<{}> = ({}) => {
       key: "desktop",
       label: <span className="workbench-tab-label">云电脑</span>,
       icon: (
-        <Progress
-          className="workbench-tab-timer"
-          type="circle"
-          percent={countdownPercent}
-          styles={{ body: { display: "flex", width: "100%", height: "100%" } }}
-          strokeWidth={9}
-          showInfo={false}
-          status={countdownRunning ? "active" : "normal"}
-          aria-label="自动续命计时进度"
-        />
+        <Tooltip title={keepaliveTooltip}>
+          <span style={{ display: "inline-flex" }}>
+            <Progress
+              className="workbench-tab-timer"
+              type="circle"
+              percent={countdownPercent}
+              styles={{ body: { display: "flex", width: "100%", height: "100%" } }}
+              strokeWidth={9}
+              showInfo={false}
+              status={countdownRunning ? "active" : "normal"}
+              aria-label="自动续命计时进度"
+            />
+          </span>
+        </Tooltip>
       ),
       children: (
         <DesktopPanel
