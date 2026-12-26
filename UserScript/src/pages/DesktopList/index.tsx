@@ -1,5 +1,5 @@
 import { FC, useEffect, useRef, useState } from "react";
-import { App, Button, Empty, Flex, Progress, Spin, Tabs, Tooltip } from "antd";
+import { App, Button, Card, Empty, Flex, Progress, Tabs, Tooltip } from "antd";
 import type { TabsProps } from "antd";
 import {
   BugOutlined,
@@ -47,24 +47,23 @@ const DesktopPanel: FC<{
   loading: boolean;
   runningIds: ReadonlySet<string>;
   onRun: (desktop: IDesktopListItem) => void;
-}> = ({ desktops, loading, runningIds, onRun }) => (
-  <Spin spinning={loading && !desktops?.length}>
-    {desktops?.length ? (
-      <Flex vertical gap={12}>
-        {desktops.map((item) => (
-          <DesktopListItem
-            key={item.id}
-            data={item}
-            loading={runningIds.has(item.id)}
-            onRun={() => onRun(item)}
-          />
-        ))}
-      </Flex>
-    ) : (
-      !loading && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无云电脑" />
-    )}
-  </Spin>
-);
+}> = ({ desktops, loading, runningIds, onRun }) =>
+  desktops?.length ? (
+    <Flex vertical gap={12}>
+      {desktops.map((item) => (
+        <DesktopListItem
+          key={item.id}
+          data={item}
+          loading={runningIds.has(item.id)}
+          onRun={() => onRun(item)}
+        />
+      ))}
+    </Flex>
+  ) : (
+    <Card loading={loading}>
+      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无云电脑" />
+    </Card>
+  );
 
 const DesktopList: FC<{}> = ({}) => {
   const { message, notification, modal } = App.useApp();
