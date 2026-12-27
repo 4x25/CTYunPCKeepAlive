@@ -1,105 +1,86 @@
-name: Release
+name: Release UserScript
 
 on:
   push:
     tags:
-      - "v*"
+      - "@*"
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag (e.g. v1.3.0)"
+        description: "已有的 UserScript 标签（如 @2026.12.27）"
         required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  # ── Job 1: 构建用户脚本并发布到 dist 分支 ───────────────────────────
-  # dist 分支同时服务两个地址：
-  #   - GitHub Pages 安装地址 https://4x25.github.io/CTYunPCKeepAlive/user-script.user.js
-  #   - Electron preload 的 raw 地址（https://github.com/4x25/CTYunPCKeepAlive/raw/refs/heads/dist/user-script.user.js，经代理加速）
   userscript:
-    name: Build & publish UserScript
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+    # 与开发版共用队列，避免同时推送 dist 分支。
     concurrency:
       group: userscript-dist
       queue: max
-    outputs:
-      script_version: ${{ steps.version.outputs.script_version }}
-      tag: ${{ steps.meta.outputs.tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          ref: ${{ inputs.tag_name && format('refs/tags/{0}', inputs.tag_name) || github.sha }}
+          persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+          package-manager-cache: false
 
-      - name: Resolve version & tag
-        id: version
+      - name: Validate UserScript tag
+        working-directory: UserScript
         run: |
-          echo "script_version=$(node -p "require('./UserScript/package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve tag
-        id: meta
-        run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${{ github.event.inputs.tag_name }}" >> "$GITHUB_OUTPUT"
+          expected="@$(node -p 'require("./package.json").version')"
+          if [[ "$RELEASE_TAG" != "$expected" ]]; then
+            echo "::error::UserScript 标签与包版本不匹配，预期为 $expected"
+            exit 1
           fi
 
-      - name: Install dependencies
+      - name: Test and build UserScript
         working-directory: UserScript
-        run: npm install
-
-      - name: Build
-        working-directory: UserScript
-        run: npm run build
-
-      - name: Publish to dist branch
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B dist origin/dist
-          cp UserScript/dist/user-script.user.js user-script.user.js
-          git add user-script.user.js
+          npm install
+          npm test
+          npm run build
+          test -s dist/user-script.user.js
+
+      - name: Checkout dist
+        uses: actions/checkout@v7
+        with:
+          ref: dist
+          path: dist
+
+      - name: Publish UserScript to dist
+        working-directory: dist
+        run: |
+          cp ../UserScript/dist/user-script.user.js user-script.user.js
+          git add -- user-script.user.js
           if git diff --cached --quiet; then
             echo "user-script.user.js 无变化，跳过提交"
-          else
-            git commit -m "chore: publish user-script v${{ steps.version.outputs.script_version }}"
-            git push origin dist
+            exit 0
           fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(userscript): publish $RELEASE_TAG"
+          git push origin HEAD:refs/heads/dist
 
-  # ── Job 2: 构建 Electron Windows x64 并上传 Release ────────────────
-  electron:
-    name: Build Electron & upload Release
-    needs: userscript
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install dependencies
-        working-directory: ElectronApp
-        run: npm install
-
-      - name: Build installer & portable (x64)
-        working-directory: ElectronApp
-        run: npm run build:win -- --x64
-
-      - name: Upload assets to Release
+      - name: Create UserScript Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.userscript.outputs.tag }}
-          files: |
-            ElectronApp/dist/*.exe
-          fail_on_unmatched_files: true
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          make_latest: false
+          generate_release_notes: true
+          body: |
+            ## 更新方式
+
+            - 浏览器：在用户脚本管理器中检查更新，或打开[脚本安装地址](https://4x25.github.io/CTYunPCKeepAlive/user-script.user.js)确认更新，再刷新天翼云电脑页面。
+            - Windows 客户端：重新打开工具，进入「设置」查看脚本版本。

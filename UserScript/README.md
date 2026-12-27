@@ -1,6 +1,6 @@
 # UserScript
 
-CTYunPCKeepAlive 的核心业务模块。脚本运行在天翼云电脑网页中，复用官方页面 SDK 获取桌面列表，通过只读预览连接和云智助手并行保活，并提供可选的积分任务自动化。
+CTYunPCKeepAlive 的核心业务模块。脚本运行在天翼云电脑网页中，复用官方页面 SDK 获取桌面列表，通过只读预览连接和云智助手并行保活，并提供积分和 Token 任务自动化。
 
 同一份构建产物既可以安装到 Tampermonkey、Violentmonkey 等用户脚本管理器，也会被 Windows Electron 客户端加载。
 
@@ -9,30 +9,28 @@ CTYunPCKeepAlive 的核心业务模块。脚本运行在天翼云电脑网页中
 1. 安装 Tampermonkey、Violentmonkey 或其他兼容的用户脚本管理器。
 2. 打开以下地址并确认安装：
 
-   https://4x25.github.io/CTYunPCKeepAlive/user-script.user.js
+   <https://4x25.github.io/CTYunPCKeepAlive/user-script.user.js>
 
-3. 访问 https://pc.ctyun.cn/ 并完成登录。
+3. 按脚本管理器提示确认[网站访问权限](#网络访问)，访问 <https://pc.ctyun.cn/> 并完成登录。
 
-脚本匹配天翼云电脑首页，并根据官方页面的 hash 路由展示登录页或桌面列表功能。
+脚本根据 `pc.ctyun.cn` 的 hash 路由展示登录页或桌面列表。在浏览器中，脚本还会在工具嵌入的云智助手和统一登录 iframe 中接收主站消息。
 
 ## 功能
 
 - 支持账号密码和手机验证码登录。
 - 读取当前账户可用的云电脑、云手机等桌面列表。
-- 按设定间隔自动执行保活，默认 19 分钟。
-- 手动立即保活。
+- 点击「续命」立即保活，或按设定间隔自动保活（默认 19 分钟）。将鼠标悬停在「云电脑」旁的进度环上，可查看预计下次保活时间。
 - 在内存中保留最近 1000 条运行日志。
-- 可选的积分任务：
-  - 在「积分任务」和「云智助手 Token」列表里按任务打开「自动」开关，任务未完成时会自动执行；
+- 在「积分任务」和「云智助手 Token」中查看余额、奖励与进度。点击「去完成」执行单项任务，或按需打开「自动」开关。**所有任务的「自动」开关默认关闭。**
   - 「登录AI云电脑」：只读预览任意一台运行中的云电脑约 8 秒；
   - 「使用1小时」等时长任务：按剩余时长分摊到所有运行中的云电脑，轮转建立只读预览连接，每台累计达到分摊时长（额外保留 1 分钟容错）；
   - 「与AI对话1次」：在云智助手登录完成后发起一次 chat/completions 调用；
-  - 「每日签到」「连续7天签到」：自动签到并在每日签到后复查、领取已达成的连续奖励。
-- 检查 GitHub Release 中是否存在新的 Electron 版本。
+  - 「每日签到」「连续7天签到」：分别控制每日签到和连续签到奖励的领取。
+- 检查当前运行环境对应的 GitHub Release 是否存在新版本：浏览器脚本检查 `@YYYY.MM.DD`，Electron 客户端检查 `vX.Y.Z`。
 
 ## 开发环境
 
-建议使用 Node.js 22 或更新版本和 npm。
+建议使用 Node.js 24 和 npm。使用 Node.js 22 时请升级到最新补丁版本，以支持测试使用的 TypeScript 类型剥离和 `module.registerHooks`。
 
 安装依赖：
 
@@ -60,7 +58,11 @@ vite-plugin-monkey 会提供开发版用户脚本：
 
     dist/user-script.user.js
 
-package.json 中的 version 会写入用户脚本版本信息；pageUrl 用于生成 updateURL 和 downloadURL。
+`package.json` 中的 `version` 会写入用户脚本的 `@version`；`pageUrl` 用于生成 `@updateURL` 和 `@downloadURL`。
+
+运行全部自动测试：
+
+    npm test
 
 ## SDK 注入机制
 
@@ -108,12 +110,6 @@ package.json 中的 version 会写入用户脚本版本信息；pageUrl 用于�
 
 日志格式、错误序列化与脱敏位于 `src/utils/logging.ts`，页面存储和接口位于 `src/utils/logger.ts`，查看界面位于 `src/components/LogDrawer`。
 
-运行日志和模拟 SDK 的生命周期测试：
-
-```bash
-npm test
-```
-
 ## 设置和本地数据
 
 设置通过 Zustand persist 保存在页面 localStorage 中，键名为：
@@ -122,19 +118,27 @@ npm test
 
 当前设置包括：
 
-| 设置         | 默认值 | 说明                          |
-| ------------ | ------ | ----------------------------- |
-| interval     | 19     | 保活间隔，单位为分钟          |
-| autoTasks    | 全部开启 | 按任务保存的「自动」开关，显式关闭后不再自动执行 |
+| 设置 | 默认值 | 说明 |
+| --- | --- | --- |
+| `interval` | 19 分钟 | 定时保活间隔，可设置为 1 至 59 分钟。 |
+| `autoTasks` | 全部关闭 | 按任务保存「自动」开关，只有值为 `true` 的任务才会自动执行。 |
 
-自动任务没有时间窗口：应用打开后会检查一次，之后每 10 分钟检查未完成任务；从关闭切换为开启时也会立即执行对应任务，该触发过程保持静默，不弹提示。执行前会先静默获取最新任务状态，已经完成的任务会跳过。积分任务和 Token 任务的操作按钮在执行期间显示 loading；时长任务会在页面可见时每 10 秒轮询状态，并在任务提前完成时终止续命。
+从旧版升级时，脚本保留续命间隔和已有的 `autoTasks` 逐项设置。旧版 `autoMission3` 和 `autoMission4` 全局开关不会转换成新开关；请在任务列表中重新选择要自动执行的任务。
+
+### 自动任务和进度刷新
+
+- 打开某项任务的「自动」开关时，脚本立即检查该任务，并尝试完成待办项。以后每次桌面列表就绪时检查一次，随后每 10 分钟检查已开启的任务。
+- 如果当天缓存显示已开启的任务均已完成，脚本会复用缓存。跨天、数据缺失或仍有待办项时，先刷新对应列表，再执行符合条件的任务。
+- 执行时长任务期间，只有页面可见且选中「积分任务」时，脚本才会每分钟复查进度。确认任务提前完成后，脚本会断开预览连接并清理本次任务。
+
+### 主站页面适配
 
 此外，脚本会：
 
-- 设置 currentDirection，使官方桌面列表使用纵向布局；
-- 设置 ctct.disabled 并替换官方页面遥测接口；
-- 恢复并锁定原生 timer 函数，降低宿主脚本对计时任务的影响；
-- 包装 history.pushState 和 history.replaceState，以响应 hash 页面切换。
+- 设置 `currentDirection`，使官方桌面列表使用纵向布局；
+- 设置 `ctct.disabled` 并替换官方页面遥测接口；
+- 恢复并锁定原生计时器函数，降低宿主脚本对计时任务的影响；
+- 包装 `history.pushState` 和 `history.replaceState`，以响应 hash 页面切换。
 
 这些操作只发生在当前天翼云电脑页面上下文中。
 
@@ -172,16 +176,18 @@ HTTP 适配与响应解析分别位于 `src/utils/assistant-http.ts` 和 `src/ut
 - 云电脑证书、密钥和 token 只在运行时内存中用于官方连接。
 - 项目日志不会主动输出连接证书、密钥或 token。
 - 脚本将设置和主站、云智助手登录凭据密文保存在主站 localStorage；云智助手人工登录时，密码候选在跨 iframe 传输前会加密，日志保存在当前页面内存，刷新后清空。
-- 云智助手登录和跳转由 eaichat.ctyun.cn 官方页面完成。
+- 云智助手登录和统一认证跳转由 `eaichat.ctyun.cn`、`desk.ctyun.cn` 官方页面完成。
 
 ## 网络访问
 
-- pc.ctyun.cn：官方登录、桌面列表和连接接口。
-- deskcdn.ctyun.cn：官方网页 SDK 和背景资源。
-- eaichat.ctyun.cn：云智助手登录、保活、Token 中心和 AI 积分任务。
-- desk.ctyun.cn：云智助手统一账号登录与回跳。
-- api.github.com：检查最新 GitHub Release。
-- 4x25.github.io：用户脚本安装和更新。
+安装或升级时，脚本管理器可能会提示确认新增的网站访问权限。具体声明见 [vite.config.ts](./vite.config.ts)。
+
+- `pc.ctyun.cn`：主站登录、桌面列表和连接接口。脚本通过 `unsafeWindow` 访问页面提供的 SDK。
+- `deskcdn.ctyun.cn`：官方网页 SDK 和背景资源。
+- `eaichat.ctyun.cn`：云智助手登录、保活、Token 中心和 AI 积分任务。
+- `desk.ctyun.cn`：云智助手统一账号登录与回跳、积分余额和任务列表。浏览器脚本通过 `GM_xmlhttpRequest` 和 `@connect desk.ctyun.cn` 跨域读取积分数据。
+- `api.github.com`：查询 GitHub Releases。
+- `4x25.github.io`：安装和更新用户脚本。
 
 ## 发布
 
@@ -189,27 +195,28 @@ HTTP 适配与响应解析分别位于 `src/utils/assistant-http.ts` 和 `src/ut
 
 每次推送到 `dev/` 开头的分支（包括 `dev/feature/test` 等多级分支），[Dev UserScript](../.github/workflows/dev-userscript.yml) 都会构建用户脚本。所有开发分支共用 `dist` 分支根目录的 `user-script.dev.user.js`，产物内容相同时跳过提交。开发版保留构建产物中的版本号和正式版更新地址。
 
-### 正式版
+### UserScript 正式版
 
-正式版由 [Release](../.github/workflows/release.yml) 工作流自动发布：
-
-1. 更新 `UserScript/package.json` 中的 version（日期格式，如 `2026.08.09`）。
-2. 按 Electron 版本打 tag（如 `v1.3.1`）并推送：
+1. 更新 `UserScript/package.json` 中的 `version`（如 `2026.12.27`），确认发布提交已包含版本变更。
+2. 在该提交上创建并推送对应的 `@YYYY.MM.DD` 标签，例如：
 
    ```bash
-   git tag v1.3.1 && git push origin v1.3.1
+   git tag '@2026.12.27'
+   git push origin '@2026.12.27'
    ```
 
-3. Workflow 自动执行：构建用户脚本 → 发布到 `dist` 分支（GitHub Pages 安装地址与 Electron 加载地址同时生效）→ 构建 Electron Windows x64 → 创建 Release 并上传安装包与便携版。
-4. 可选：创建 `@YYYY.MM.DD` 标签的脚本快照 Release（见[根 README](../README.md) 的版本命名规则），作为本次脚本更新的说明页。
+3. [Release UserScript](../.github/workflows/release.yml) 响应 `@*` 标签，校验版本、运行测试并构建脚本。工作流只更新 `dist` 分支中的 `user-script.user.js`，随后创建对应的 GitHub Release。
+4. GitHub Pages 部署完成后，检查[正式安装地址](https://4x25.github.io/CTYunPCKeepAlive/user-script.user.js)的 `@version` 与发布版本是否一致。
 
-脚本快照（`@YYYY.MM.DD`）每次刷新页面时自动更新，无需手动操作。
+浏览器中的「检查版本更新」从 GitHub Releases 查找 `@` 开头的正式版本，因此需要公开发布对应的 Release。手动重跑工作流时，请填写已有的脚本标签。工作流会用该标签的源码重新构建并覆盖正式脚本。
+
+浏览器用户在脚本管理器中检查更新并确认安装后，刷新天翼云电脑页面。桌面用户重新打开客户端即可加载新版脚本。Windows 客户端通过 [`vX.Y.Z` 标签独立发布](../ElectronApp/README.md#发布与维护)。
 
 ## 常见问题
 
 ### 一直停留在“启动中”
 
-通常表示官方 main bundle 获取失败、定点替换没有匹配，或 window.**APP** 未成功暴露。先检查浏览器控制台和网络请求，再确认天翼云页面是否刚刚改版。
+先在浏览器控制台查找「云电脑 SDK 初始化失败」，查看失败阶段。脚本会先从官方页面运行时获取 SDK，失败后再尝试下载并适配官方 `main` 脚本。可据此检查脚本请求和页面改版情况。
 
 ### AI 积分任务提示未登录
 
@@ -217,6 +224,6 @@ HTTP 适配与响应解析分别位于 `src/utils/assistant-http.ts` 和 `src/ut
 
 ### 修改间隔后计时从头开始
 
-这是预期行为。interval 变化时，倒计时进度会重置为 0。
+修改续命间隔后，倒计时会从头开始。如果本轮定时保活正在执行，新间隔从本轮结束时开始计算。
 
 项目整体说明和许可证状态见 [根 README](../README.md)。

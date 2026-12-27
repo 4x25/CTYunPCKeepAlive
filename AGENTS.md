@@ -11,7 +11,7 @@
 
 ## 环境与启动
 
-要求 Node.js 22+（实测 Node 24）。每个子包独立 `npm install`，仓库不提交 lockfile（`.gitignore` 已忽略 `package-lock.json`）。
+建议使用 Node.js 24。CI 使用 Node.js 22 的最新补丁版本，测试依赖 TypeScript 类型剥离和 `module.registerHooks`。每个子包独立 `npm install`，仓库不提交 lockfile（`.gitignore` 已忽略 `package-lock.json`）。
 
 ### UserScript
 
@@ -19,7 +19,7 @@
 cd UserScript
 npm install
 npm run dev     # http://127.0.0.1:5173/__vite-plugin-monkey.install.user.js
-npm run build   # tsc + vite build
+npm run build   # tsc -b && vite build
 npm test        # node --test tests/*.test.mjs
 ```
 
@@ -88,15 +88,17 @@ agent-browser --session ctyun-client connect 9222
 - 主站密码登录成功后由 `src/utils/credential-capture.ts` 保存；必须等进入 `#/desktop-list` 且 `authData` 更新后才写。验证码登录不会保存凭据。
 - 助手使用常驻 iframe（id `CTYunPCKeepAlive-assistant`）。`src/utils/assistant.ts` 负责自动登录、会话绑定、失效重登、并发合并；`assistant-bridge.ts` 管理双通道、页面实例 ID、消息回执及官方密码登录候选的加密传输，继续使用官方 `login-success` 回跳消息；Electron 直接通道为当前 iframe 文档安装并释放接收端。`assistant-http.ts` / `assistant-response.ts` 负责在 iframe 内发 HTTP 对话并解析 SSE/JSON。
 - 助手人工密码登录的候选凭据先在内存中准备密文，会话就绪后才写入主站 localStorage 的 `CTYunPCKeepAlive_ASSISTANT_CREDENTIALS`。自动登录优先读取助手凭据，缺失时使用主站凭据；主站密码凭据更新或退出时同时清理助手条目。
-- **助手页面只在需要人工介入时显示**（自动登录失败、验证码/二次验证、缺少凭据），人工登录成功后必须自动收起并继续原任务。不要恢复“查看助手”入口或常驻状态展示。
+- **自动流程仅在需要人工介入时展开助手登录页**（自动登录失败、验证码/二次验证、缺少凭据），人工登录成功后必须自动收起并继续原任务。工具栏的「调试云智助手」由用户主动打开，使用独立的 `debugOpen` 状态。不要恢复“查看助手”入口或常驻状态展示。
 - 助手 HTTP 对话必须收到有效回复和正常结束标记才算成功；HTTP 200 的业务失败、空回复、截断、异常断流、超时都要判失败。明确 401 且尚未生成时才能重登重试一次，结果未知时不能自动重发。
 
-### 保活
+### 保活与自动任务
 
 - `src/utils/keepalive-task.ts` 持有完整生命周期：删除旧连接、创建/连接桌面、等待 SDK 确认、保持、清理。SDK 只有一个共享 clink 实例，**不同桌面必须串行**；同一桌面并发会被跳过。
 - 每个 SDK 请求 30 秒超时；超时后的迟到请求只能观察结算，不能恢复旧任务。不要绕过 `createKeepaliveRunner` 直接调用 `__APP__` 做保活。
-- 默认保持约 8 秒；自动积分任务由 `src/hooks/useTaskAutomation.ts` 按任务要求计算保持时长并复用同一流程，时长任务会轮询任务状态，完成提前时通过 `stopSignal` 终止连接。
-- 计时器和 `fetch` 通过 `src/utils/nativeFunctions.ts` 从隐藏 iframe 获取并绑定到 `pageWindow`（页面真实窗口）；`hookWindow()` 会把被宿主篡改的计时器恢复为原生版本。改这部分时不要破坏 `this` 绑定，否则浏览器会抛 `Illegal invocation`，调度和请求都会失效。
+- 普通手动和定时保活在同一桌面内并行执行只读预览（默认保持约 8 秒）和云智助手保活。等两路结束后统一报告一次结果，任意一路确认成功即算成功。登录和时长积分任务只执行只读预览。
+- `src/hooks/useSettings.ts` 的 `autoTasks` 默认是空对象，只有显式设为 `true` 的任务才会自动执行。`src/hooks/useTaskAutomation.ts` 在开关开启时立即检查对应任务，桌面列表就绪后每 10 分钟扫描一次已开启的任务。
+- 时长任务按剩余进度在多台云电脑之间分段轮转。页面可见且选中「积分任务」时每分钟复查进度，确认提前完成后通过 `stopSignal` 终止连接并清理。
+- `src/utils/nativeFunctions.ts` 在主站从隐藏 iframe 获取计时器和 `fetch`，在助手和统一登录页使用当前窗口的原生方法，统一绑定到 `pageWindow`。`hookWindow()` 会把被宿主篡改的计时器恢复为原生版本。改这部分时不要破坏 `this` 绑定，否则浏览器会抛 `Illegal invocation`，调度和请求都会失效。
 
 ### 日志
 
@@ -114,12 +116,15 @@ agent-browser --session ctyun-client connect 9222
 
 ## 发布
 
-- `UserScript/package.json` 的 `version` 是日期格式（如 `2026.09.16`），会写入油猴脚本元信息；`ElectronApp/package.json` 是 `vX.Y.Z` 应用版本。
-- 发布靠 tag：`git tag vX.Y.Z && git push origin vX.Y.Z`。CI（`.github/workflows/release.yml`）会构建用户脚本并推送到 `dist` 分支，再构建 Windows x64 安装包/便携版上传 Release。
-- CI 没有 lint/test 步骤；发布前本地至少跑两个包的 `npm run build` 和 `UserScript` 的 `npm test`。不要手动修改 `dist` 分支或提交 `UserScript/dist`。
+- `@*` 只发布 UserScript。标签为 `@` 加 `UserScript/package.json` 的 `version`（如 `@2026.12.27`）。`.github/workflows/release.yml` 校验标签、运行 `npm test` 并构建脚本，更新 `dist` 分支的 `user-script.user.js`，再创建脚本 Release。GitHub Pages 和客户端共用这份正式脚本。
+- `v*` 只发布 ElectronApp。标签为 `v` 加 `ElectronApp/package.json` 的 `version`（如 `1.3.0` 对应 `v1.3.0`）。`.github/workflows/release-electron.yml` 校验标签并构建 Windows x64 安装包和便携版，上传到客户端 Release。GitHub 的 Latest 标记留给客户端。
+- 手动触发时填写对应模块的已有标签，工作流检出标签指向的源码。两个通道都需要公开的正式 Release；`src/utils/version-check.ts` 按运行环境和标签前缀筛选版本。
+- 推送 `dev/**` 分支触发 `.github/workflows/dev-userscript.yml`，只更新 `dist` 分支的 `user-script.dev.user.js`。两个脚本工作流共用 `userscript-dist` 并发队列。
+- 发布前本地至少跑两个包的 `npm run build` 和 `UserScript` 的 `npm test`。不要手动修改 `dist` 分支或提交 `UserScript/dist`。
 
 ## 本地文件与提交
 
-- `docs/` 和 `.env` 已在根 `.gitignore` 忽略；验证截图/运行记录放 `docs/verification/` 但不要提交。`node_modules/`、`out/`、`dist/`、`package-lock.json` 均已忽略。
+- `screenshots/` 保存根 README 引用的产品截图，提交前确认账号、桌面 ID 等信息已脱敏。临时验证截图和运行记录放在 `docs/verification/`，仅供本地使用，不要提交。
+- `.env`、`node_modules/`、`out/`、`dist/`、`package-lock.json` 均已忽略。
 - 提交信息沿用仓库风格：`type(scope): summary`（如 `feat(userscript): ...`、`fix(electron): ...`、`docs: ...`）。
 - 代码中的 UI 文案、日志、注释使用简体中文；标识符使用英文。

@@ -1,0 +1,62 @@
+name: Release ElectronApp
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "已有的 ElectronApp 标签（如 v1.3.1）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  electron:
+    if: github.event.deleted != true
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag_name && format('refs/tags/{0}', inputs.tag_name) || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Validate ElectronApp tag
+        shell: bash
+        working-directory: ElectronApp
+        run: |
+          expected="v$(node -p 'require("./package.json").version')"
+          if [[ "$RELEASE_TAG" != "$expected" ]]; then
+            echo "::error::ElectronApp 标签与包版本不匹配，预期为 $expected"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        working-directory: ElectronApp
+        run: npm install
+
+      - name: Build installer & portable (x64)
+        working-directory: ElectronApp
+        run: npm run build:win -- --x64 --publish never
+
+      - name: Upload assets to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            ElectronApp/dist/*-x64-setup.exe
+            ElectronApp/dist/*-x64-portable.exe
+          fail_on_unmatched_files: true
