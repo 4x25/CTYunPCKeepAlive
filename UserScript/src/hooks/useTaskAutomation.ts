@@ -20,6 +20,7 @@ import {
   pointTaskKey,
   pointTaskKind,
   pointTaskNeedsAction,
+  taskSnapshotNeedsConfirmation,
   tokenTaskIsComplete,
   tokenTaskKey,
   tokenTaskKind,
@@ -46,6 +47,7 @@ export type TaskRunResult = "completed" | "partial" | "failed" | "skipped" | "de
 interface TaskRunOptions {
   quiet?: boolean;
   confirmedPoints?: PointsSnapshot;
+  confirmedToken?: TokenSnapshot;
 }
 
 export interface TaskAutomationControls {
@@ -60,6 +62,7 @@ export interface TaskAutomationControls {
 interface Options {
   desktops?: IDesktopListItem[];
   points: PointsSnapshot;
+  token: TokenSnapshot;
   keepaliveIntervalMs: number;
   activeTab: string;
   refreshPoints: (options?: { quiet?: boolean }) => Promise<PointsSnapshot | null>;
@@ -68,15 +71,6 @@ interface Options {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "任务执行失败";
-}
-
-function isCurrentLocalDay(timestamp: number): boolean {
-  if (!timestamp) return false;
-  const cached = new Date(timestamp);
-  const today = new Date();
-  return cached.getFullYear() === today.getFullYear() &&
-    cached.getMonth() === today.getMonth() &&
-    cached.getDate() === today.getDate();
 }
 
 function wait(ms: number): Promise<void> {
@@ -90,6 +84,7 @@ function isOutcomeWarning(outcome: TokenCheckinOutcome): boolean {
 export default function useTaskAutomation({
   desktops,
   points,
+  token,
   keepaliveIntervalMs,
   activeTab,
   refreshPoints,
@@ -101,6 +96,7 @@ export default function useTaskAutomation({
   const runningRef = useRef<Set<string>>(new Set());
   const desktopRef = useRef(desktops);
   const pointsRef = useRef(points);
+  const tokenRef = useRef(token);
   const autoTasksRef = useRef(autoTasks);
   const autoRunning = useRef(false);
   const checkinFlight = useRef<Promise<TaskRunResult> | null>(null);
@@ -120,6 +116,7 @@ export default function useTaskAutomation({
 
   desktopRef.current = desktops;
   pointsRef.current = points;
+  tokenRef.current = token;
   autoTasksRef.current = autoTasks;
   activeTabRef.current = activeTab;
   refreshPointsRef.current = refreshPoints;
@@ -524,7 +521,8 @@ export default function useTaskAutomation({
       let taskName = `Token 任务 ${taskDefId}`;
       const extraRunningKeys: string[] = [];
       try {
-        const snapshot = await refreshToken({ silent: source === "scheduled", quiet: true });
+        const snapshot = options.confirmedToken ??
+          await refreshToken({ silent: source === "scheduled", quiet: true });
         if (!snapshot) throw new Error("Token 任务状态获取失败");
         const task = snapshot.tasks.find((item) => item.taskDefId === taskDefId);
         if (!task) {
@@ -575,6 +573,7 @@ export default function useTaskAutomation({
         });
         const outcome = await runTokenCheckin({
           readTasks: fetchTokenTasks,
+          initialTasks: snapshot.tasks,
           receive: receiveTokenTask,
           sleep: wait,
           log: (text) => logger.info("mission", "token.task.recheck", text, { taskDefId }),
@@ -639,7 +638,10 @@ export default function useTaskAutomation({
           const cachedCandidates = cachedPoints.tasks.filter((task) =>
             enabledPointTaskIds.has(task.taskDefId) && pointTaskNeedsAction(task)
           );
-          const pointsNeedConfirmation = !isCurrentLocalDay(cachedPoints.updatedDate) || cachedCandidates.length > 0;
+          const pointsNeedConfirmation = taskSnapshotNeedsConfirmation(
+            cachedPoints.updatedDate,
+            cachedCandidates.length > 0,
+          );
           if (pointsNeedConfirmation) {
             const confirmedPoints = await refreshPointsRef.current({ quiet: true });
             if (!confirmedPoints) {
@@ -657,21 +659,45 @@ export default function useTaskAutomation({
             }
           }
         }
-        const token = await refreshTokenRef.current({ silent: true, quiet: true });
-        if (!token) {
-          logger.warn("scheduler", "task.auto.token_unavailable", "Token 任务状态获取失败，稍后重试");
-          return;
+        const enabledTokenTaskIds = new Set(
+          Object.entries(autoTasksRef.current).flatMap(([key, enabled]) => {
+            if (!enabled || !key.startsWith("token:")) return [];
+            const taskDefId = Number(key.slice("token:".length));
+            return Number.isFinite(taskDefId) && tokenTaskKind(taskDefId) ? [taskDefId] : [];
+          }),
+        );
+        if (enabledTokenTaskIds.size > 0) {
+          const cachedToken = tokenRef.current;
+          const cachedCandidates = cachedToken.tasks.filter((task) =>
+            enabledTokenTaskIds.has(task.taskDefId) && tokenTaskNeedsAction(task)
+          );
+          const tokenNeedsConfirmation = taskSnapshotNeedsConfirmation(
+            cachedToken.updatedDate,
+            cachedCandidates.length > 0,
+            cachedToken.tasksAvailable,
+          );
+          if (tokenNeedsConfirmation) {
+            const confirmedToken = await refreshTokenRef.current({ silent: true, quiet: true });
+            if (!confirmedToken) {
+              logger.warn("scheduler", "task.auto.token_unavailable", "Token 任务状态获取失败，稍后重试");
+              return;
+            }
+            const candidates = confirmedToken.tasks.filter((task) =>
+              enabledTokenTaskIds.has(task.taskDefId) && tokenTaskNeedsAction(task)
+            );
+            const dailyEnabled = candidates.some((task) => task.taskDefId === TOKEN_DAILY_TASK_ID);
+            const weeklyEnabled = candidates.some((task) => task.taskDefId === TOKEN_WEEKLY_TASK_ID);
+            let tokenResult: TaskRunResult | null = null;
+            if (dailyEnabled) {
+              tokenResult = await runTokenTaskRef.current(TOKEN_DAILY_TASK_ID, "scheduled", { confirmedToken });
+            } else if (weeklyEnabled) {
+              tokenResult = await runTokenTaskRef.current(TOKEN_WEEKLY_TASK_ID, "scheduled", { confirmedToken });
+            }
+            if (tokenResult === "failed" || tokenResult === "partial" || tokenResult === "deferred") {
+              allCompleted = false;
+            }
+          }
         }
-        const daily = token.tasks.find((task) => task.taskDefId === TOKEN_DAILY_TASK_ID);
-        const weekly = token.tasks.find((task) => task.taskDefId === TOKEN_WEEKLY_TASK_ID);
-        const dailyEnabled = daily != null && tokenTaskNeedsAction(daily) &&
-          autoTasksRef.current[tokenTaskKey(TOKEN_DAILY_TASK_ID)] === true;
-        const weeklyEnabled = weekly != null && tokenTaskNeedsAction(weekly) &&
-          autoTasksRef.current[tokenTaskKey(TOKEN_WEEKLY_TASK_ID)] === true;
-        let tokenResult: TaskRunResult | null = null;
-        if (dailyEnabled) tokenResult = await runTokenTaskRef.current(TOKEN_DAILY_TASK_ID, "scheduled");
-        else if (weeklyEnabled) tokenResult = await runTokenTaskRef.current(TOKEN_WEEKLY_TASK_ID, "scheduled");
-        if (tokenResult === "failed" || tokenResult === "partial" || tokenResult === "deferred") allCompleted = false;
         logger.info("scheduler", "task.auto.completed", allCompleted
           ? "自动任务检查结束"
           : "自动任务存在未完成项，等待下一轮检查", {

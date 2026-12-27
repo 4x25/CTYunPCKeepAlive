@@ -102,6 +102,7 @@ test("usage 为 null/空对象时按 0 展示，任务列表仍保留", async ()
   const snapshot = await fetchTokenSnapshot();
   assert.deepEqual(snapshot.token, { totalTokens: 0, usedTokens: 0, expTokens: 0, remainTokens: 0 });
   assert.equal(snapshot.tasks.length, 2);
+  assert.equal(snapshot.tasksAvailable, true);
   assert.equal(snapshot.usageAvailable, true);
   assert.equal(snapshot.warning, null);
 
@@ -109,6 +110,7 @@ test("usage 为 null/空对象时按 0 展示，任务列表仍保留", async ()
   const empty = await fetchTokenSnapshot();
   assert.deepEqual(empty.token, { totalTokens: 0, usedTokens: 0, expTokens: 0, remainTokens: 0 });
   assert.equal(empty.tasks.length, 2);
+  assert.equal(empty.tasksAvailable, true);
   assert.equal(empty.usageAvailable, true);
 });
 
@@ -117,6 +119,7 @@ test("usage 或 tasks 单侧失败时展示另一侧并给出部分数据提示"
   const usageFailed = await fetchTokenSnapshot();
   assert.equal(usageFailed.token.totalTokens, 0);
   assert.equal(usageFailed.tasks.length, 2);
+  assert.equal(usageFailed.tasksAvailable, true);
   assert.equal(usageFailed.usageAvailable, false);
   assert.match(usageFailed.warning, /用量获取失败/);
 
@@ -124,6 +127,7 @@ test("usage 或 tasks 单侧失败时展示另一侧并给出部分数据提示"
   const tasksFailed = await fetchTokenSnapshot();
   assert.equal(tasksFailed.token.remainTokens, 800);
   assert.equal(tasksFailed.tasks.length, 0);
+  assert.equal(tasksFailed.tasksAvailable, false);
   assert.equal(tasksFailed.usageAvailable, true);
   assert.match(tasksFailed.warning, /任务列表获取失败/);
 
@@ -131,6 +135,7 @@ test("usage 或 tasks 单侧失败时展示另一侧并给出部分数据提示"
   const businessFailed = await fetchTokenSnapshot();
   assert.equal(businessFailed.token.totalTokens, 1000);
   assert.equal(businessFailed.tasks.length, 0);
+  assert.equal(businessFailed.tasksAvailable, false);
   assert.equal(businessFailed.usageAvailable, true);
   assert.match(businessFailed.warning, /任务列表解析失败/);
 });

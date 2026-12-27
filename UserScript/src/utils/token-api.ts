@@ -96,6 +96,7 @@ async function readTokenBodies(): Promise<TokenBodies> {
 interface ParsedTokenBodies {
   token: TokenSummary;
   tasks: TokenTask[];
+  tasksAvailable: boolean;
   usageAvailable: boolean;
   warning: string | null;
 }
@@ -130,7 +131,7 @@ function parseTokenBodies(bodies: TokenBodies): ParsedTokenBodies {
   if (!usageParsed && !tasksParsed) {
     throw new Error(warning || "Token 数据解析失败");
   }
-  return { token, tasks, usageAvailable: usageParsed, warning };
+  return { token, tasks, tasksAvailable: tasksParsed, usageAvailable: usageParsed, warning };
 }
 
 function normalizeTokenTasks(rawTasks: RawTokenTask[]): TokenTask[] {
@@ -182,6 +183,7 @@ export async function fetchTokenSnapshot(options: SnapshotOptions = {}): Promise
     token: parsed.token,
     tasks: parsed.tasks,
     updatedDate: Date.now(),
+    tasksAvailable: parsed.tasksAvailable,
     usageAvailable: parsed.usageAvailable,
     warning: parsed.warning,
   };

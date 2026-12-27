@@ -63,6 +63,8 @@ export interface TokenSnapshot {
   token: TokenSummary;
   tasks: TokenTask[];
   updatedDate: number;
+  /** 任务列表是否成功读取并解析；false 时自动任务扫描需要重试 */
+  tasksAvailable: boolean;
   /** usage 是否成功解析；false 时 token 全 0 仅作占位，不代表真实用量 */
   usageAvailable?: boolean;
   /** 部分数据获取失败时的提示；null/undefined 表示完整成功 */

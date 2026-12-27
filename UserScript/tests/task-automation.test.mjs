@@ -20,6 +20,7 @@ const {
   pointTaskKey,
   pointTaskKind,
   pointTaskNeedsAction,
+  taskSnapshotNeedsConfirmation,
   tokenTaskIsComplete,
   tokenDailyTasksComplete,
   tokenTaskKey,
@@ -160,4 +161,16 @@ test("每日任务全部完成后停止当天的面板自动刷新判断", () =>
     tokenTask({ taskDefId: 3002, taskDefName: "连续7天签到", canReceive: true }),
   ]), true, "连续 7 天奖励不影响今日签到完成状态");
   assert.equal(tokenDailyTasksComplete([tokenTask()]), false);
+});
+
+test("当天无待执行任务时复用快照，否则确认最新任务状态", () => {
+  const today = new Date();
+  const todaySnapshot = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12).getTime();
+  const yesterdaySnapshot = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1, 12).getTime();
+
+  assert.equal(taskSnapshotNeedsConfirmation(todaySnapshot, false), false);
+  assert.equal(taskSnapshotNeedsConfirmation(todaySnapshot, true), true);
+  assert.equal(taskSnapshotNeedsConfirmation(todaySnapshot, false, false), true);
+  assert.equal(taskSnapshotNeedsConfirmation(yesterdaySnapshot, false), true);
+  assert.equal(taskSnapshotNeedsConfirmation(0, false), true);
 });

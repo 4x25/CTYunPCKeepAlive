@@ -37,6 +37,7 @@ export interface TokenCheckinOptions {
 
 export interface TokenCheckinIo {
   readTasks: () => Promise<TokenTask[]>;
+  initialTasks?: TokenTask[];
   receive: (taskDefId: number, progress: number) => Promise<void>;
   sleep?: (ms: number) => Promise<void>;
   log?: (message: string) => void;
@@ -185,7 +186,7 @@ export async function runTokenCheckin(
 ): Promise<TokenCheckinOutcome> {
   const dailyEnabled = options.daily !== false;
   const streakEnabled = options.streak !== false;
-  let tasks = await io.readTasks();
+  let tasks = io.initialTasks ?? await io.readTasks();
   let outcome: TokenCheckinOutcome;
   let dailyChanged = false;
 

@@ -384,5 +384,6 @@ export function emptyTokenSnapshot(): TokenSnapshot {
     token: { totalTokens: 0, usedTokens: 0, expTokens: 0, remainTokens: 0 },
     tasks: [],
     updatedDate: 0,
+    tasksAvailable: false,
   };
 }

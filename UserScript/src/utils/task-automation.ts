@@ -79,6 +79,20 @@ export function pointDailyTasksComplete(tasks: readonly PointTask[]): boolean {
   return dailyTasks.length > 0 && dailyTasks.every(pointTaskIsComplete);
 }
 
+/** 任务快照不是今天的数据，或缓存里仍有待执行任务时，需要请求最新状态确认。 */
+export function taskSnapshotNeedsConfirmation(
+  updatedDate: number,
+  hasCandidates: boolean,
+  dataAvailable = true,
+): boolean {
+  if (hasCandidates || !dataAvailable || !updatedDate) return true;
+  const cached = new Date(updatedDate);
+  const today = new Date();
+  return cached.getFullYear() !== today.getFullYear() ||
+    cached.getMonth() !== today.getMonth() ||
+    cached.getDate() !== today.getDate();
+}
+
 /** 每台云电脑分摊任务剩余时长，并额外加 1 分钟容错。 */
 export function durationHoldMs(
   task: Pick<PointTask, "taskDefId" | "taskDefName" | "currentProgress" | "totalProgress">,

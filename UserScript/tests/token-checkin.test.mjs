@@ -98,6 +98,22 @@ test("已失效的每日签到和连续奖励都不会发起领取", async () =>
   assert.match(outcome.message, /每日签到任务未下发/);
 });
 
+test("自动任务扫描传入已确认任务时，签到流程复用快照作为首次读取", async () => {
+  const state = {
+    tasks: [task({ canReceive: false, status: 2 })],
+    calls: [],
+    reads: 0,
+    logs: [],
+  };
+  const outcome = await runTokenCheckin({
+    ...io(state),
+    initialTasks: state.tasks,
+  }, { streak: false });
+
+  assert.equal(outcome.outcome, "done");
+  assert.equal(state.reads, 0);
+});
+
 test("每日签到后重新读取任务并领取刚达成的连续 7 天奖励", async () => {
   const state = {
     tasks: [task(), streak({ canReceive: false, status: 0 })],
